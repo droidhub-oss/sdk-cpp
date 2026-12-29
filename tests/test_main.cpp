@@ -4,6 +4,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -157,6 +163,149 @@ TEST_CASE("path segments are escaped like encodeURIComponent") {
   CHECK(detail::seg("it's(ok)!~*") == "it's(ok)!~*");
 }
 
+// ------------------------------------------------------- HTTP
+
+namespace {
+
+// An HTTP server on 127.0.0.1 for the client's own requests. It records each
+// request's head and answers with `reply`, or never when `reply` is empty.
+class LocalServer {
+ public:
+  explicit LocalServer(std::string reply) : reply_(std::move(reply)) {
+    fd_ = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0);
+    REQUIRE(::listen(fd_, 8) == 0);
+    socklen_t len = sizeof addr;
+    getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len);
+    port_ = ntohs(addr.sin_port);
+    thread_ = std::thread([this] { run(); });
+  }
+  ~LocalServer() {
+    stop_ = true;
+    thread_.join();
+    for (int c : held_) close(c);
+    close(fd_);
+  }
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
+  std::vector<std::string> requests() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return requests_;
+  }
+
+ private:
+  void run() {
+    while (!stop_) {
+      pollfd p{fd_, POLLIN, 0};
+      if (poll(&p, 1, 10) <= 0) continue;
+      int c = accept(fd_, nullptr, nullptr);
+      if (c < 0) continue;
+#ifdef SO_NOSIGPIPE
+      int one = 1;
+      setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+      std::string head;
+      char buf[4096];
+      while (head.find("\r\n\r\n") == std::string::npos && !stop_) {
+        pollfd q{c, POLLIN, 0};
+        if (poll(&q, 1, 10) <= 0) continue;
+        ssize_t n = recv(c, buf, sizeof buf, 0);
+        if (n <= 0) break;
+        head.append(buf, static_cast<size_t>(n));
+      }
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        requests_.push_back(head);
+      }
+      if (reply_.empty()) {
+        held_.push_back(c);  // never answered
+        continue;
+      }
+#ifdef MSG_NOSIGNAL
+      send(c, reply_.data(), reply_.size(), MSG_NOSIGNAL);
+#else
+      send(c, reply_.data(), reply_.size(), 0);
+#endif
+      close(c);
+    }
+  }
+
+  std::string reply_;
+  int fd_ = -1;
+  int port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+  std::mutex mu_;
+  std::vector<std::string> requests_;
+  std::vector<int> held_;
+};
+
+std::string reply(const std::string& body) {
+  return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+         std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+ClientOptions at(const LocalServer& server, double timeoutSeconds = 60, int maxRetries = 2) {
+  ClientOptions o;
+  o.baseUrl = server.url();
+  o.timeoutSeconds = timeoutSeconds;
+  o.maxRetries = maxRetries;
+  return o;
+}
+
+}  // namespace
+
+TEST_CASE("VER-2: every request names the SDK in DroidHub-SDK") {
+  LocalServer server(reply(R"({"rooms":[],"room":{"id":"room_1"}})"));
+  DroidHub dh("dh_api_test", at(server));
+  dh.listRooms();
+  dh.createRoom("Lab");
+  auto requests = server.requests();
+  REQUIRE(requests.size() == 2);
+  for (const auto& head : requests) CHECK(head.find("\r\nDroidHub-SDK: cpp/" DROIDHUB_VERSION "\r\n") != std::string::npos);
+}
+
+TEST_CASE("ERR-6: a request with no answer times out as network_error; only reads retry it") {
+  LocalServer server("");
+  auto started = std::chrono::steady_clock::now();
+  try {
+    DroidHub("dh_api_test", at(server, 0.1, 0)).listRooms();
+    FAIL("no timeout");
+  } catch (const Error& e) {
+    CHECK(e.code() == "network_error");
+    CHECK(e.status() == 0);
+  }
+  CHECK(std::chrono::steady_clock::now() - started < 2s);
+  CHECK(server.requests().size() == 1);
+
+  try {
+    DroidHub("dh_api_test", at(server, 0.1)).listRooms();
+  } catch (const Error& e) {
+    CHECK(e.code() == "network_error");
+  }
+  CHECK(server.requests().size() == 1 + 3);  // a read: two retries
+  try {
+    DroidHub("dh_api_test", at(server, 0.1)).createRoom("Lab");
+  } catch (const Error& e) {
+    CHECK(e.code() == "network_error");
+  }
+  CHECK(server.requests().size() == 1 + 3 + 1);  // a write: none
+
+  ClientOptions negative;
+  negative.timeoutSeconds = -1;
+  CHECK_THROWS_WITH_AS(DroidHub("dh_api_test", negative), doctest::Contains("timeoutSeconds"), Error);
+  CHECK(ClientOptions{}.timeoutSeconds == 60);
+}
+
+TEST_CASE("ERR-6: timeoutSeconds 0 sets no limit") {
+  LocalServer server(reply(R"({"rooms":[]})"));
+  CHECK(DroidHub("dh_api_test", at(server, 0)).listRooms().empty());
+}
+
 // ------------------------------------------------------- the room's state
 
 TEST_CASE("ESTOP-1/4: the e-stop comes from the room's metadata, and an unknown version fails safe") {
@@ -173,6 +322,9 @@ TEST_CASE("ESTOP-1/4: the e-stop comes from the room's metadata, and an unknown 
   // A version this SDK can't read: treated as e-stopped.
   CHECK(detail::estopFrom(R"({"droidhub":{"v":2,"estop":null}})"));
   CHECK(detail::estopFrom(R"({"droidhub":{"v":"1","estop":null}})"));
+  CHECK(detail::estopFrom(R"({"droidhub":{"v":null,"estop":null}})"));
+  CHECK(detail::estopFrom(R"({"droidhub":{"v":true,"estop":null}})"));
+  CHECK(detail::estopFrom(R"({"droidhub":{"v":2,"estop":null}})")->reason->find("update") != std::string::npos);
 }
 
 TEST_CASE("participants and capabilities come from metadata") {

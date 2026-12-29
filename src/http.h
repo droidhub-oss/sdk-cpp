@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 
+#include "droidhub/droidhub.h"
 #include "droidhub/error.h"
 #include "droidhub/types.h"
 
@@ -10,6 +11,9 @@ namespace droidhub::detail {
 
 /** The longest Retry-After the SDK waits out by itself; longer ones are thrown. */
 inline constexpr double MaxRetryWaitSeconds = 30;
+
+/** What every API request sends as DroidHub-SDK (VER-2). */
+inline constexpr char SdkHeader[] = "cpp/" DROIDHUB_VERSION;
 
 /** One client's way to the v2 API: its key, base URL and retry budget. */
 class Http {

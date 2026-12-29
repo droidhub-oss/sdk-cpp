@@ -147,7 +147,10 @@ Every failure is a `droidhub::Error` with `code()`, `status()` (the HTTP
 status, or 0), `retryAfter()` and `requestId()` (quote it when you report a
 problem; the console's Logs find it). Rate-limited requests are retried after
 their `Retry-After`, and reads that fail in transit are retried, up to
-`ClientOptions::maxRetries` (default 2).
+`ClientOptions::maxRetries` (default 2). A request with no answer after
+`ClientOptions::timeoutSeconds` (default 60; 0 for no limit) fails with
+`network_error`, and only reads are retried. Every request sends
+`DroidHub-SDK: cpp/<version>`.
 
 ## Tests
 

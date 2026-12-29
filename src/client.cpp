@@ -50,6 +50,8 @@ DroidHub::DroidHub(const std::string& key, ClientOptions options) {
                 "it comes from.");
   if (k.rfind("dh_api_", 0) != 0 && k.rfind("dh_sk_", 0) != 0)
     throw Error("invalid_key", "That isn't a DroidHub key. Pass an API key (dh_api_…) or a stream key (dh_sk_…).");
+  if (!(options.timeoutSeconds >= 0))
+    throw Error("invalid_request", "timeoutSeconds must be a number of seconds, 0 or more (0: no limit).");
   std::string base = options.baseUrl.empty() ? DefaultBaseUrl : options.baseUrl;
   while (!base.empty() && base.back() == '/') base.pop_back();
   http_ = std::make_shared<detail::Http>(k, base, std::max(0, options.maxRetries), options.timeoutSeconds);
