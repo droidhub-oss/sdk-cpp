@@ -119,6 +119,11 @@ media threads instead.
 | `conn->can()`, `estop()`, `state()`, `participants()`, `media()` | What it may do, the room's e-stop, the link, who's there, the room's media settings. |
 | `conn->disconnect()` | Leave. Destroying the connection leaves too. |
 
+When a connection ends, by `disconnect()` or by destroying it, its failsafes
+stop with `disconnected` and `onDisconnected` runs before the destructor
+returns. Keep whatever those handlers use alive until then (declare it before
+the connection).
+
 `onDisconnected` says why it ended: `superseded` (another connection took this
 identity), `removed`, `room_closed`, `server_shutdown`, `network` or `client`.
 

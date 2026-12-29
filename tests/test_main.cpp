@@ -420,12 +420,13 @@ void listen(Failsafe& f, Watch& w) {
 }  // namespace
 
 TEST_CASE("FS-3: idle, active on input, stopped after silence, active again on input") {
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
+  Watch w;
   auto a = make("rover");
   FailsafeOptions options;
   options.topics = std::vector<std::string>{"drive"};
   options.timeoutMs = 60;
   auto f = a.conn->failsafe(options);
-  Watch w;
   listen(f, w);
   CHECK((f.state() == FailsafeState::Idle));
   std::this_thread::sleep_for(100ms);  // silence before any input doesn't stop it
@@ -444,11 +445,12 @@ TEST_CASE("FS-3: idle, active on input, stopped after silence, active again on i
 }
 
 TEST_CASE("FS-3: the sender leaving stops it") {
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
+  Watch w;
   auto a = make("rover");
   FailsafeOptions options;
   options.timeoutMs = 0;  // no timer
   auto f = a.conn->failsafe(options);
-  Watch w;
   listen(f, w);
   a.core->receive(msg("drive", "x", "pilot"));
   CHECK(waitFor([&] { return f.active(); }));
@@ -460,9 +462,10 @@ TEST_CASE("FS-3: the sender leaving stops it") {
 }
 
 TEST_CASE("FS-4/5: e-stop and link stop it; only input brings it back") {
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
+  Watch w;
   auto a = make("rover");
   auto f = a.conn->failsafe();
-  Watch w;
   listen(f, w);
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return f.active(); }));
@@ -506,10 +509,11 @@ TEST_CASE("FS-2: input that arrived while e-stopped stays ignored after the clea
 }
 
 TEST_CASE("FS-4: made in an e-stopped room, it announces its stop once") {
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
+  Watch w;
   auto a = make("rover");
   a.core->roomMetadata(EstopMeta, true);
   auto f = a.conn->failsafe();
-  Watch w;
   listen(f, w);
   CHECK((f.state() == FailsafeState::Stopped));
   CHECK(waitFor([&] { return w.size() == 1; }));
@@ -532,11 +536,12 @@ TEST_CASE("FS-1: a negative timeout is refused; * means every topic") {
 // ------------------------------------------------- review regressions
 
 TEST_CASE("a throwing app handler doesn't keep the failsafe from the e-stop or the end") {
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
+  Watch w;
   auto a = make("rover");
   a.conn->onEstop([](const std::optional<Estop>&) { throw std::runtime_error("app bug"); });
   a.conn->onDisconnected([](const std::string&) { throw std::runtime_error("app bug"); });
   auto f = a.conn->failsafe();
-  Watch w;
   listen(f, w);
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return f.active(); }));
@@ -546,8 +551,9 @@ TEST_CASE("a throwing app handler doesn't keep the failsafe from the e-stop or t
 }
 
 TEST_CASE("dropping the failsafe handle doesn't turn it off") {
-  auto a = make("rover");
+  // Declared before the connection: its failsafes stop (and call back) when it ends.
   std::atomic<int> stops{0};
+  auto a = make("rover");
   a.conn->failsafe().onStop([&](FailsafeReason) { ++stops; });  // handle dropped at once
   a.core->receive(msg("drive", "x"));
   std::this_thread::sleep_for(20ms);
