@@ -80,7 +80,10 @@ class FakeTransport : public detail::Transport {
   std::shared_ptr<LocalAudio> publishAudio(const AudioFormat&, const detail::AudioPlan&) override {
     throw Error("unsupported", "fake");
   }
-  void disconnect() override { disconnected = true; }
+  void disconnect() override {
+    if (onLeave) onLeave();
+    disconnected = true;
+  }
 
   std::vector<Sent> sentCopy() {
     std::lock_guard<std::mutex> lock(mu);
@@ -90,6 +93,7 @@ class FakeTransport : public detail::Transport {
   std::string identity_;
   std::weak_ptr<detail::Core> peerCore;
   std::optional<std::string> spoofFrom;
+  std::function<void()> onLeave;
   std::atomic<bool> drop{false};
   std::atomic<bool> disconnected{false};
   std::mutex mu;
@@ -777,6 +781,26 @@ TEST_CASE("LINK-1: disconnect() ends it for good with reason client") {
   CHECK((a.conn->state() == ConnectionState::Disconnected));
 }
 
+TEST_CASE("FS-4: disconnect() stops the failsafe before the transport has finished leaving") {
+  std::atomic<int> stops{0};
+  std::atomic<bool> stoppedInTime{false};
+  auto robot = make("robot");
+  FailsafeOptions noTimer;
+  noTimer.timeoutMs = 0;
+  auto failsafe = robot.conn->failsafe(noTimer);
+  failsafe.onStop([&](FailsafeReason r) {
+    if (r == FailsafeReason::Disconnected) ++stops;
+  });
+  robot.core->receive(msg("drive", "x"));
+  REQUIRE(waitFor([&] { return failsafe.active(); }));
+  // Leaving can take seconds when the network is slow about it.
+  robot.transport->onLeave = [&] { stoppedInTime = waitFor([&] { return stops == 1; }, 500ms); };
+  robot.conn->disconnect();
+  CHECK(stoppedInTime);
+  CHECK(robot.transport->disconnected);
+  CHECK(waitFor([&] { return stops == 1; }));
+}
+
 TEST_CASE("destroying a connection runs its last events first") {
   std::atomic<int> count{0};
   {
@@ -837,6 +861,15 @@ TEST_CASE("audio plans") {
   AudioOptions bad;
   bad.quality = "loud";
   CHECK(codeOf([&] { detail::audioPlan(room, bad); }) == "invalid_request");
+}
+
+TEST_CASE("publishing works with a server that doesn't send media settings") {
+  // The fake refuses to publish with "unsupported": getting that far means the plan was made.
+  auto camera = make("camera", {"video.publish", "audio.publish"});
+  REQUIRE(camera.conn->media().is_null());
+  CHECK(codeOf([&] { camera.conn->video.publish({640, 360}); }) == "unsupported");
+  CHECK(codeOf([&] { camera.conn->video.publishEncoded({Codec::H264, 640, 360}); }) == "unsupported");
+  CHECK(codeOf([&] { camera.conn->audio.publish({48000, 1}); }) == "unsupported");
 }
 
 TEST_CASE("CAP-3: publishing without the capability fails locally") {

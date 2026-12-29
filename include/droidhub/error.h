@@ -19,8 +19,8 @@ namespace droidhub {
  * internal_error 500 (quote requestId() when you report it), and more.
  *
  * The SDK (status 0 unless noted): invalid_key, network_error, http_error,
- * unsupported_transport, connect_failed, not_connected, rpc_timeout,
- * rpc_unknown_method, rpc_error.
+ * unsupported_transport, connect_failed, not_connected, publish_failed,
+ * send_failed, rpc_timeout, rpc_unknown_method, rpc_error.
  */
 class Error : public std::runtime_error {
  public:

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DroidHub VERSION 0.1.0 LANGUAGES CXX)
+project(DroidHub VERSION 0.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,11 @@ option(DROIDHUB_BUILD_EXAMPLES "Build the examples" ${DROIDHUB_TOP_LEVEL})
 option(DROIDHUB_FETCH_LIVEKIT "Download LiveKit's prebuilt C++ SDK when find_package(LiveKit) doesn't find one" ON)
 set(DROIDHUB_LIVEKIT_VERSION "1.15.0" CACHE STRING "LiveKit C++ SDK version to download")
 
+# What FetchContent unpacks is dated when it's unpacked. (DOWNLOAD_EXTRACT_TIMESTAMP
+# says the same per download, but CMake before 3.24 refuses it.)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
 include(FetchContent)
 
 # ---------------------------------------------------------------- dependencies
@@ -23,8 +28,7 @@ include(FetchContent)
 find_package(nlohmann_json 3.11 QUIET)
 if(NOT nlohmann_json_FOUND)
   FetchContent_Declare(nlohmann_json
-    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
   set(JSON_Install ON CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(nlohmann_json)
 endif()
@@ -61,6 +65,7 @@ set(DROIDHUB_BASE_SOURCES
 
 add_library(droidhub ${DROIDHUB_BASE_SOURCES} src/livekit_transport.cpp)
 add_library(DroidHub::droidhub ALIAS droidhub)
+target_compile_features(droidhub PUBLIC cxx_std_17)  # the headers need it, so apps get it too
 target_include_directories(droidhub
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
   PRIVATE src)
@@ -96,7 +101,6 @@ if(DROIDHUB_BUILD_TESTS)
   enable_testing()
   FetchContent_Declare(doctest
     URL https://github.com/doctest/doctest/archive/refs/tags/v2.4.12.tar.gz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR do-not-build)
   FetchContent_MakeAvailable(doctest)
   add_executable(droidhub_tests tests/test_main.cpp ${DROIDHUB_BASE_SOURCES})
@@ -106,6 +110,9 @@ if(DROIDHUB_BUILD_TESTS)
   # The device side of the end-to-end test against a real server (tests/e2e.py).
   add_executable(droidhub_e2e_device tests/e2e_device.cpp)
   target_link_libraries(droidhub_e2e_device PRIVATE DroidHub::droidhub)
+  # Encoded video and sound through a local media server (tests/media.py).
+  add_executable(droidhub_media_test tests/media_test.cpp)
+  target_link_libraries(droidhub_media_test PRIVATE DroidHub::droidhub)
 endif()
 
 # ------------------------------------------------------------------- install

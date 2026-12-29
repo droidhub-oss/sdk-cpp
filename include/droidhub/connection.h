@@ -36,14 +36,20 @@ class LocalEncodedVideo {
   virtual ~LocalEncodedVideo() = default;
   virtual const std::string& name() const = 0;
   /**
-   * Send one complete access unit (for H.264, Annex B with start codes).
-   * Returns false when the media engine didn't take it. timestampUs 0 means now.
+   * Send one complete access unit (for H.264, Annex B with start codes, and no
+   * B-frames). Returns false when the media engine didn't take it. timestampUs
+   * 0 means now. Viewers see nothing until a keyframe: send one first, and
+   * whenever feedback() asks.
    */
   virtual bool pushFrame(const std::uint8_t* data, std::size_t size, bool keyframe, std::int64_t timestampUs = 0) = 0;
   bool pushFrame(const std::vector<std::uint8_t>& data, bool keyframe, std::int64_t timestampUs = 0) {
     return pushFrame(data.data(), data.size(), keyframe, timestampUs);
   }
-  /** What the network asks of your encoder since the last call: a keyframe, a bitrate. Poll it often. */
+  /**
+   * What the network asks of your encoder since the last call: a keyframe, a
+   * bitrate. Poll it before every frame. It asks for a keyframe when a viewer
+   * joins and after a loss, and keeps asking until you send one.
+   */
   virtual EncoderFeedback feedback() = 0;
   virtual void stop() = 0;
 };
@@ -52,7 +58,11 @@ class LocalEncodedVideo {
 class LocalAudio {
  public:
   virtual ~LocalAudio() = default;
-  /** Send one frame, in the format given at publish (10 ms frames suit it best). */
+  /**
+   * Send one frame, in the format given at publish (10 ms frames suit it best).
+   * About a second of sound can wait to be sent; past that, this blocks until
+   * there's room, so pushing faster than real time is paced for you.
+   */
   virtual void pushFrame(const AudioFrame& frame) = 0;
   /** Stop sending sound without unpublishing. Frames pushed meanwhile are dropped. */
   virtual void mute() = 0;
@@ -116,11 +126,15 @@ class Failsafe {
 
 /**
  * A live connection to a room. Handlers run on the connection's own event
- * thread, one at a time, in the order things happened: don't block in one
- * (waiting on an RPC call's future inside a handler is fine). Video and audio
- * frames arrive on media threads instead. Every method may be called from any
- * thread. Ending the connection (disconnect(), or destroying it) stops all of
- * it; don't destroy a connection from inside its own handler.
+ * thread, one at a time, in the order things happened, and so does a
+ * failsafe's timer: while a handler blocks, nothing else is heard and no
+ * failsafe can time out. Waiting on an RPC call's future inside a handler works,
+ * but holds everything up until the answer: wait on a thread of your own when a
+ * failsafe matters. Video and audio frames arrive on media threads instead.
+ * Every method may be called from any thread. Ending the connection
+ * (disconnect(), or destroying it) stops all of it; don't destroy a connection
+ * from inside its own handler, and don't reach it through the unique_ptr that
+ * owns it in one: while that pointer is destroying it, it may already be null.
  */
 class Connection {
  public:
@@ -134,7 +148,7 @@ class Connection {
     /**
      * Send on a topic. Needs data.publish, and fails while the room is
      * e-stopped. Topics are 1 to 128 characters (dh.… are reserved), payloads
-     * at most 15 KiB.
+     * 1 byte to 15 KiB: an empty one isn't delivered.
      */
     void send(const std::string& topic, const std::string& payload, const SendOptions& options = {});
     void send(const std::string& topic, const std::vector<std::uint8_t>& payload, const SendOptions& options = {});
@@ -239,11 +253,13 @@ class Connection {
   Off onReconnected(std::function<void()> handler);
   /**
    * The connection ended for good: superseded (another connection took this
-   * identity), removed, room_closed, server_shutdown, network or client.
+   * identity), removed, room_closed, server_shutdown, network or client. After
+   * your own disconnect() it runs, and failsafes stop, without waiting for the
+   * media engine to finish leaving.
    */
   Off onDisconnected(std::function<void(const std::string& reason)> handler);
 
-  /** Leave the room. */
+  /** Leave the room. Returns once it has left. */
   void disconnect();
 
  private:

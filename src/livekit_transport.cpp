@@ -6,6 +6,7 @@
 #include <livekit/livekit.h>
 
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <deque>
 #include <thread>
@@ -25,8 +26,22 @@ namespace {
 std::once_flag lkInit;
 std::atomic<bool> initialized{false};
 
+/**
+ * On a Mac, the media engine writing to a TCP connection the server has closed
+ * raises SIGPIPE, which ends the app without a message. Ignore it, unless the
+ * app has already said what to do with it. On Linux the engine never raises it.
+ */
+void ignoreSigpipe() {
+#ifdef __APPLE__
+  struct sigaction current {};
+  if (sigaction(SIGPIPE, nullptr, &current) == 0 && !(current.sa_flags & SA_SIGINFO) && current.sa_handler == SIG_DFL)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
 void initLiveKit() {
   std::call_once(lkInit, [] {
+    ignoreSigpipe();
     // DROIDHUB_RTC_LOG_LEVEL ("debug", "info"...) shows the media engine's own notes; by default only its warnings.
     livekit::LogLevel level = livekit::LogLevel::Warn;
     if (const char* env = std::getenv("DROIDHUB_RTC_LOG_LEVEL")) {
@@ -238,6 +253,9 @@ class LkLocalEncodedVideo final : public LocalEncodedVideo {
   std::mutex mu_;
 };
 
+/** How much sound waits to be sent before pushFrame() holds the caller back. */
+constexpr int AudioQueueMs = 1000;
+
 class LkLocalAudio final : public LocalAudio {
  public:
   LkLocalAudio(std::weak_ptr<livekit::Room> room, std::shared_ptr<livekit::AudioSource> source,
@@ -252,9 +270,13 @@ class LkLocalAudio final : public LocalAudio {
       throw Error("invalid_request", "An audio frame holds the same number of samples for every channel.");
     if (muted_) return;
     try {
-      livekit::AudioFrame lk(frame.samples, frame.sampleRate, frame.channels,
-                             static_cast<int>(frame.samples.size() / static_cast<std::size_t>(frame.channels)));
-      source_->captureFrame(lk);
+      const auto perChannel = static_cast<int>(frame.samples.size() / static_cast<std::size_t>(frame.channels));
+      livekit::AudioFrame lk(frame.samples, frame.sampleRate, frame.channels, perChannel);
+      // With the queue full, a frame waits its own length for room. LiveKit gives up after
+      // 20 ms by default, and then refuses the next frame because this one is still waiting.
+      const int waitMs = static_cast<int>(perChannel * 1000LL / frame.sampleRate) + AudioQueueMs;
+      std::lock_guard<std::mutex> lock(mu_);  // one frame waits at a time
+      source_->captureFrame(lk, waitMs);
     } catch (const std::exception& e) {
       rethrowAs("invalid_request", e);
     }
@@ -276,6 +298,7 @@ class LkLocalAudio final : public LocalAudio {
   std::shared_ptr<livekit::AudioSource> source_;
   std::shared_ptr<livekit::LocalAudioTrack> track_;
   AudioFormat format_;
+  std::mutex mu_;
   std::atomic<bool> muted_{false};
 };
 
@@ -608,7 +631,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
     try {
       auto src = std::make_shared<livekit::VideoSource>(source.width, source.height);
       auto track = livekit::LocalVideoTrack::createLocalVideoTrack(name, src);
-      local->publishTrack(track, videoOptions(plan));
+      publishTrack(*local, track, videoOptions(plan));
       return std::make_shared<LkLocalVideo>(room_, src, track, name, source.width, source.height);
     } catch (const Error&) {
       throw;
@@ -626,7 +649,9 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
       auto options = videoOptions(plan);
       options.video_codec = codecOf(source.codec);  // must match the source's
       options.simulcast = false;                   // one encoder, one layer
-      local->publishTrack(track, options);
+      // Without it LiveKit picks a real encoder, which takes the frames and sends nothing.
+      options.video_encoder = livekit::VideoEncoderBackend::PreEncoded;
+      publishTrack(*local, track, options);
       return std::make_shared<LkLocalEncodedVideo>(room_, src, track, name);
     } catch (const Error&) {
       throw;
@@ -638,7 +663,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
   std::shared_ptr<LocalAudio> publishAudio(const AudioFormat& format, const AudioPlan& plan) override {
     auto local = localOrThrow();
     try {
-      auto src = std::make_shared<livekit::AudioSource>(format.sampleRate, format.channels, 1000);
+      auto src = std::make_shared<livekit::AudioSource>(format.sampleRate, format.channels, AudioQueueMs);
       auto track = livekit::LocalAudioTrack::createLocalAudioTrack("audio", src);
       livekit::TrackPublishOptions options;
       options.source = livekit::TrackSource::SOURCE_MICROPHONE;
@@ -648,7 +673,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
         options.audio_encoding = encoding;
       }
       if (plan.dtx) options.dtx = *plan.dtx;
-      local->publishTrack(track, options);
+      publishTrack(*local, track, options);
       return std::make_shared<LkLocalAudio>(room_, src, track, format);
     } catch (const Error&) {
       throw;
@@ -813,6 +838,16 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
     return local;
   }
 
+  /**
+   * One at a time: LiveKit adds a track and then says which codec it's for, and an offer
+   * made in between for another track settles on the wrong one. Encoded video then sends nothing.
+   */
+  void publishTrack(livekit::LocalParticipant& local, const std::shared_ptr<livekit::Track>& track,
+                    const livekit::TrackPublishOptions& options) {
+    std::lock_guard<std::mutex> lock(publishMu_);
+    local.publishTrack(track, options);
+  }
+
   bool wants(livekit::TrackKind kind) const {
     if (kind == livekit::TrackKind::KIND_VIDEO) return core_->has(capability::VideoReceive);
     if (kind == livekit::TrackKind::KIND_AUDIO) return core_->has(capability::AudioReceive);
@@ -842,6 +877,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
   std::shared_ptr<Core> core_;
   const std::string identity_;
   std::shared_ptr<livekit::Room> room_;
+  std::mutex publishMu_;
   mutable std::mutex mu_;
   std::map<std::string, Known> publications_;
   std::map<std::string, std::shared_ptr<LkRemoteVideo>> videos_;

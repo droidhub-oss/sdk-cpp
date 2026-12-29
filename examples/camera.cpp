@@ -43,6 +43,7 @@ int main() {
   std::signal(SIGINT, [](int) { running = false; });
   std::signal(SIGTERM, [](int) { running = false; });
 
+  int status = 0;
   try {
     droidhub::ClientOptions options;
     if (const char* base = std::getenv("DROIDHUB_BASE_URL")) options.baseUrl = base;
@@ -63,8 +64,8 @@ int main() {
     video->stop();
   } catch (const droidhub::Error& e) {
     std::cerr << e.code() << ": " << e.what() << std::endl;
-    return 1;
+    status = 1;
   }
-  droidhub::shutdown();
-  return 0;
+  droidhub::shutdown();  // the connection is gone by now
+  return status;
 }

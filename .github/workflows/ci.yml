@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # The media server the media test runs against.
+  LIVEKIT_SERVER_VERSION: 1.13.11
+  LIVEKIT_SERVER_SHA256: 1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb
+
 jobs:
   build:
     strategy:
@@ -21,5 +26,29 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build -j 4
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Media server (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL -o livekit.tar.gz "https://github.com/livekit/livekit/releases/download/v${LIVEKIT_SERVER_VERSION}/livekit_${LIVEKIT_SERVER_VERSION}_linux_amd64.tar.gz"
+          echo "${LIVEKIT_SERVER_SHA256}  livekit.tar.gz" | sha256sum -c -
+          sudo tar -xzf livekit.tar.gz -C /usr/local/bin livekit-server
+      - name: Media server (macOS)
+        if: runner.os == 'macOS'
+        run: brew install livekit
+      - name: Media test
+        run: python3 tests/media.py build/droidhub_media_test
+
+  # Ubuntu 22.04 with nothing newer than its own packages, installed as the README says.
+  stock-ubuntu:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Dependencies
+        run: apt-get update && apt-get install -y ca-certificates cmake g++ git libcurl4-openssl-dev
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cmake --version && cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j 4
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure

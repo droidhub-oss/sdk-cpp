@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, [](int) { running = false; });
   std::signal(SIGTERM, [](int) { running = false; });
 
+  int status = 0;
   try {
     droidhub::ClientOptions options;
     if (const char* base = std::getenv("DROIDHUB_BASE_URL")) options.baseUrl = base;
@@ -53,7 +54,8 @@ int main(int argc, char** argv) {
       std::cout << "stopped: " << droidhub::toString(why) << std::endl;
     });
 
-    conn->data.on("drive", [&](const droidhub::Message& m) {
+    // Its own copy of the handle: a handler can outlive what this block declares.
+    conn->data.on("drive", [failsafe](const droidhub::Message& m) {
       if (!failsafe.active()) return;
       auto cmd = m.json();
       setMotors(cmd.value("l", 0.0), cmd.value("r", 0.0));
@@ -85,8 +87,8 @@ int main(int argc, char** argv) {
     }
   } catch (const droidhub::Error& e) {
     std::cerr << e.code() << ": " << e.what() << std::endl;
-    return 1;
+    status = 1;
   }
-  droidhub::shutdown();
-  return 0;
+  droidhub::shutdown();  // the connection is gone by now
+  return status;
 }

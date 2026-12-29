@@ -30,7 +30,9 @@ std::string join(const std::vector<std::string>& v) {
 }  // namespace
 
 int main() {
+  // What the handlers use outlives the connection.
   std::atomic<bool> running{true};
+  std::atomic<int> videoFrames{0}, audioFrames{0};
   try {
     ClientOptions options;
     if (const char* base = std::getenv("DROIDHUB_BASE_URL")) options.baseUrl = base;
@@ -52,17 +54,18 @@ int main() {
     hold.onStop([](FailsafeReason r) { say(std::string("hold-stop ") + toString(r)); });
     hold.onResume([] { say("hold-resume"); });
 
-    conn->data.on("drive", [&](const Message& m) {
+    conn->data.on("drive", [failsafe](const Message& m) {
       say("drive " + m.from.value_or("?") + " " + m.text() + " active=" + (failsafe.active() ? "1" : "0"));
     });
     conn->data.on("dh.hb", [](const Message&) { say("hb"); });
-    conn->data.on("cmd", [&](const Message& m) {
+    auto& room = *conn;  // not the pointer: it can be null while it destroys the connection
+    conn->data.on("cmd", [&room](const Message& m) {
       const std::string c = m.text();
       const std::string from = m.from.value_or("");
       say("cmd " + c + " from " + from);
       if (c == "call") {
         try {
-          auto answer = conn->rpc.call(from, "ack", Json{{"seq", 3}}, 3000).get();
+          auto answer = room.rpc.call(from, "ack", Json{{"seq", 3}}, 3000).get();
           say("result ok seq=" + std::to_string(answer.value("seq", -1)));
         } catch (const Error& e) {
           say("result " + e.code());
@@ -70,10 +73,10 @@ int main() {
       } else if (c == "telemetry") {
         SendOptions lossy;
         lossy.reliable = false;
-        conn->data.sendJson("telemetry", {{"volts", 11.7}}, lossy);
+        room.data.sendJson("telemetry", {{"volts", 11.7}}, lossy);
       } else if (c == "send") {
         try {
-          conn->data.send("status", "hello");
+          room.data.send("status", "hello");
           say("send ok");
         } catch (const Error& e) {
           say("send " + e.code());
@@ -97,7 +100,6 @@ int main() {
       running = false;
     });
 
-    std::atomic<int> videoFrames{0}, audioFrames{0};
     conn->video.onStream([&](std::shared_ptr<RemoteVideo> v) {
       say("video-stream " + v->from() + " " + v->name());
       v->onFrame([&videoFrames](const VideoFrame& f) {

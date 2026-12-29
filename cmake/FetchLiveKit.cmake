@@ -32,7 +32,7 @@ function(droidhub_fetch_livekit version)
 
   set(url "https://github.com/livekit/client-sdk-cpp/releases/download/v${version}/livekit-sdk-${platform}-${version}.${ext}")
   message(STATUS "DroidHub: using LiveKit's C++ SDK ${version} for ${platform}")
-  FetchContent_Declare(livekit_sdk URL "${url}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR do-not-build)
+  FetchContent_Declare(livekit_sdk URL "${url}" SOURCE_SUBDIR do-not-build)
   FetchContent_MakeAvailable(livekit_sdk)
   set(LiveKit_DIR "${livekit_sdk_SOURCE_DIR}/lib/cmake/LiveKit" CACHE PATH "LiveKit's CMake package" FORCE)
 endfunction()

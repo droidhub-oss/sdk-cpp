@@ -13,7 +13,7 @@
 #include "droidhub/error.h"
 #include "droidhub/types.h"
 
-#define DROIDHUB_VERSION "0.1.0"
+#define DROIDHUB_VERSION "0.1.1"
 
 namespace droidhub {
 
@@ -24,8 +24,10 @@ class Http;
 inline constexpr const char* DefaultBaseUrl = "https://platform.droidhub.cloud";
 
 /**
- * Release the media engine. Call it at the end of main, once every
- * connection has ended; without it the engine notes that it wasn't shut down.
+ * Release the media engine. Call it at the end of main, once every connection
+ * has been destroyed (or disconnect() has returned): one still open can't leave
+ * its room properly. The process can't connect again afterwards. Without it the
+ * engine notes that it wasn't shut down.
  */
 void shutdown();
 

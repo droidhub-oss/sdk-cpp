@@ -4,6 +4,14 @@
 
 namespace droidhub {
 
+namespace {
+/** The room's settings for "video" or "audio"; null when the server didn't send any. */
+Json mediaSettings(const detail::Core& core, const char* kind) {
+  const Json media = core.media();
+  return media.is_object() ? media.value(kind, Json(nullptr)) : Json(nullptr);
+}
+}  // namespace
+
 Connection::Connection(std::shared_ptr<detail::Core> core, std::unique_ptr<detail::Transport> transport)
     : core_(std::move(core)), transport_(std::move(transport)) {
   core_->setTransport(transport_.get());
@@ -18,8 +26,9 @@ Connection::~Connection() {
 
 void Connection::disconnect() {
   if (core_->state() == ConnectionState::Disconnected) return;
-  transport_->disconnect();
+  // Say so first: leaving can take seconds, and a failsafe has to stop its device now.
   core_->link(ConnectionState::Disconnected, "client");
+  transport_->disconnect();
 }
 
 std::string Connection::roomId() const { return core_->roomId(); }
@@ -90,7 +99,7 @@ std::shared_ptr<LocalVideo> Connection::VideoApi::publish(const FrameSource& sou
   c_.core_->requireCapability(capability::VideoPublish);
   if (source.width <= 0 || source.height <= 0)
     throw Error("invalid_request", "Say the size of the frames you'll push: FrameSource{width, height}.");
-  auto plan = detail::videoPlan(c_.core_->media().value("video", Json(nullptr)), options);
+  auto plan = detail::videoPlan(mediaSettings(*c_.core_, "video"), options);
   return c_.transport_->publishVideo(source, plan, c_.core_->videoName());
 }
 
@@ -101,7 +110,7 @@ std::shared_ptr<LocalEncodedVideo> Connection::VideoApi::publishEncoded(const En
     throw Error("invalid_request", "Say the size of the encoded video: EncodedSource{codec, width, height}.");
   VideoOptions own = options;
   own.codec.reset();  // the source's codec is the codec
-  auto plan = detail::videoPlan(c_.core_->media().value("video", Json(nullptr)), own);
+  auto plan = detail::videoPlan(mediaSettings(*c_.core_, "video"), own);
   return c_.transport_->publishEncoded(source, plan, c_.core_->videoName());
 }
 
@@ -119,7 +128,7 @@ std::shared_ptr<LocalAudio> Connection::AudioApi::publish(const AudioFormat& for
   c_.core_->requireCapability(capability::AudioPublish);
   if (format.sampleRate <= 0 || format.channels <= 0 || format.channels > 2)
     throw Error("invalid_request", "Say the sound's format: AudioFormat{sampleRate, channels (1 or 2)}.");
-  auto plan = detail::audioPlan(c_.core_->media().value("audio", Json(nullptr)), options);
+  auto plan = detail::audioPlan(mediaSettings(*c_.core_, "audio"), options);
   return c_.transport_->publishAudio(format, plan);
 }
 
