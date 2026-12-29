@@ -1,0 +1,170 @@
+# DroidHub for C++
+
+Connect a Linux robot, or any C++ app, to a DroidHub room. Send its cameras
+and microphone, take its commands, answer calls, and stop safely when the link
+drops. What the video and the data mean is up to your app.
+
+This is the C++ twin of [`@droidhub/sdk`](https://github.com/droidhub-oss/sdk-js)
+and the [Python SDK](https://github.com/droidhub-oss/sdk-python): the same
+rooms, data, RPC, e-stop and failsafe, call for call, in C++17. The transport
+underneath is WebRTC, through [LiveKit's C++ SDK](https://github.com/livekit/client-sdk-cpp);
+nothing about it leaks into your code.
+
+Runs on Linux (x64 and arm64: Ubuntu 22.04 and later, Debian 12, Raspberry Pi
+OS 64-bit, Jetson) and macOS. It passes the
+[DroidHub SDK conformance suite](https://github.com/droidhub-oss/sdk-conformance).
+
+## Install
+
+CMake 3.20 or later, a C++17 compiler and libcurl (`sudo apt install
+cmake g++ libcurl4-openssl-dev`). The build downloads LiveKit's prebuilt C++
+SDK for your platform, nlohmann/json and (for the tests) doctest.
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(droidhub GIT_REPOSITORY https://github.com/droidhub-oss/sdk-cpp.git GIT_TAG v0.1.0)
+FetchContent_MakeAvailable(droidhub)
+target_link_libraries(my_robot PRIVATE DroidHub::droidhub)
+```
+
+Or build and install it, then `find_package(DroidHub)`:
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+sudo cmake --install build
+```
+
+Already have LiveKit's C++ SDK? Put it on `CMAKE_PREFIX_PATH`, or turn
+`DROIDHUB_FETCH_LIVEKIT` off and point `LiveKit_DIR` at it.
+
+## A robot in one file
+
+Your server mints a stream key for the robot (`dh.room(id).keys.create(...)`
+in the JavaScript or Python SDK, or the console). The robot needs only that key:
+
+```cpp
+#include <droidhub/droidhub.h>
+
+int main() {
+  droidhub::DroidHub dh(std::getenv("DROIDHUB_KEY"));  // dh_sk_…
+  auto conn = dh.connect();                              // a stream key knows its room
+
+  // Stop the motors when commands stop: 500 ms of silence, the pilot leaving,
+  // the e-stop, or the link dropping.
+  droidhub::FailsafeOptions safety;
+  safety.topics = std::vector<std::string>{"drive"};
+  auto failsafe = conn->failsafe(safety);
+  failsafe.onStop([](droidhub::FailsafeReason) { setMotors(0, 0); });
+
+  conn->data.on("drive", [&](const droidhub::Message& m) {
+    if (!failsafe.active()) return;
+    auto cmd = m.json();
+    setMotors(cmd["l"], cmd["r"]);
+  });
+
+  conn->rpc.handle("battery", [](const droidhub::Json&, const droidhub::RpcContext&) {
+    return droidhub::Json{{"volts", readBattery()}};
+  });
+
+  auto camera = conn->video.publish({1280, 720});
+  while (conn->state() != droidhub::ConnectionState::Disconnected) {
+    camera->pushFrame(captureFrame());  // RGBA, BGRA, RGB24, I420 or NV12
+  }
+  droidhub::shutdown();
+}
+```
+
+[`examples/rover.cpp`](examples/rover.cpp) and
+[`examples/camera.cpp`](examples/camera.cpp) are complete programs:
+
+```sh
+DROIDHUB_KEY=dh_sk_… ./build/rover
+```
+
+## Keys
+
+- **Stream key** (`dh_sk_…`): bound to one room, often to one identity, with
+  the capabilities it allows: `video.publish`, `video.receive`,
+  `audio.publish`, `audio.receive`, `data.publish`. This is what goes on a
+  robot. `dh.connect()` joins its room as its identity.
+- **API key** (`dh_api_…`): acts for your organisation. Keep it on your
+  server. With one, name the room and an identity:
+  `dh.room(id).connect({.identity = "rover-1"})` (C++20) or set
+  `ConnectOptions::identity`.
+
+A key with spaces or a newline around it is trimmed. Anything that isn't a
+DroidHub key fails at once with `invalid_key`.
+
+## Connections
+
+`connect()` blocks until joined and returns a `std::unique_ptr<Connection>`.
+Handlers run on the connection's own event thread, one at a time, in the order
+things happened; every method may be called from any thread. Waiting on an
+RPC call's future inside a handler is fine. Video and audio frames arrive on
+media threads instead.
+
+| | |
+|---|---|
+| `conn->data.send(topic, payload, {to, reliable})` | Send text or bytes (up to 15 KiB) to everyone, or to `to`. `reliable = false` for a stream of positions. `sendJson()` for JSON. Needs `data.publish`; fails while e-stopped. Topics starting with `dh.` are reserved. |
+| `conn->data.on(topic, handler)` | Receive a topic, or every topic with `"*"`. `m.from` is unset for a message your server sent. |
+| `conn->rpc.call(identity, method, payload, timeoutMs)` | Call a method on another connection. Returns a `std::future<Json>`; `get()` throws `rpc_timeout`, `rpc_unknown_method` or the handler's own code. |
+| `conn->rpc.handle(method, handler)` | Answer a method. Return JSON; throw `droidhub::Error` to fail with its code. |
+| `conn->video.publish({w, h}, options)` | Publish raw frames. Options override the room's settings: `resolution`, `framerate`, `maxBitrateKbps`, `codec`, `simulcast`, `priority`. |
+| `conn->video.publishEncoded({Codec::H264, w, h})` | Publish your encoder's output as is (a Pi's or Jetson's hardware H.264): `pushFrame(data, size, keyframe)`, and poll `feedback()` for keyframe and bitrate requests. |
+| `conn->video.onStream(handler)` | Someone's video arrived; `video->onFrame(handler, PixelFormat::Rgba)` for its frames. |
+| `conn->audio.publish({48000, 1})` | Publish 16-bit PCM; `pushFrame()` 10 ms at a time, `mute()`, `unmute()`. |
+| `conn->audio.onStream(handler)` | Someone's sound arrived; `onFrame()` for its PCM. |
+| `conn->failsafe({topics, timeoutMs})` | See below. |
+| `conn->onEstop`, `onCapabilities`, `onParticipantJoined`, `onParticipantLeft`, `onParticipantUpdated`, `onReconnecting`, `onReconnected`, `onDisconnected` | Events. Each returns a function that unsubscribes. |
+| `conn->can()`, `estop()`, `state()`, `participants()`, `media()` | What it may do, the room's e-stop, the link, who's there, the room's media settings. |
+| `conn->disconnect()` | Leave. Destroying the connection leaves too. |
+
+`onDisconnected` says why it ended: `superseded` (another connection took this
+identity), `removed`, `room_closed`, `server_shutdown`, `network` or `client`.
+
+## Failsafe
+
+A failsafe says when to stop moving. Data on its topics is input: the first
+input makes it active, and it stops, once, for the first of:
+
+- `timeout`: no input for `timeoutMs` (default 500; 0 turns the timer off)
+- `sender_left`: whoever sent the latest input left the room
+- `estop`: the room's e-stop latched
+- `reconnecting`, `disconnected`: the link dropped or ended
+
+It comes back only with new input, never by itself when the e-stop clears or
+the link returns. Messages still reach your handlers while it's stopped: check
+`failsafe.active()`.
+
+## Errors
+
+Every failure is a `droidhub::Error` with `code()`, `status()` (the HTTP
+status, or 0), `retryAfter()` and `requestId()` (quote it when you report a
+problem; the console's Logs find it). Rate-limited requests are retried after
+their `Retry-After`, and reads that fail in transit are retried, up to
+`ClientOptions::maxRetries` (default 2).
+
+## Tests
+
+```sh
+cmake -B build && cmake --build build -j && ./build/droidhub_tests
+```
+
+The unit tests run everything but the media engine, against a fake. The
+end-to-end test drives a C++ device from a Python pilot against a real server:
+
+```sh
+pip install "droidhub[rtc]"
+DROIDHUB_API_KEY=dh_api_… DROIDHUB_BASE_URL=https://platform.droidhub.cloud \
+  python tests/e2e.py build/droidhub_e2e_device
+```
+
+## Releases
+
+Versions follow semver; [`CHANGELOG.md`](CHANGELOG.md) says what changed. To
+release, set the version in `CMakeLists.txt` and `DROIDHUB_VERSION`, add its
+changelog section, and push the tag `vX.Y.Z`.
+
+## License
+
+MIT

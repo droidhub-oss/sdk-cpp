@@ -1,0 +1,601 @@
+// Unit tests: everything but the LiveKit transport, which a fake replaces.
+// Two fake connections can be wired together so data and RPC go both ways.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include "core.h"
+#include "droidhub/droidhub.h"
+#include "http.h"
+#include "media_plan.h"
+#include "transport.h"
+
+using namespace droidhub;
+using namespace std::chrono_literals;
+
+namespace droidhub::detail {
+std::unique_ptr<Connection> connectLiveKit(const Grant&) { throw Error("unsupported", "No LiveKit in the unit tests."); }
+void shutdownLiveKit() {}
+}  // namespace droidhub::detail
+
+namespace {
+
+template <typename Pred>
+bool waitFor(Pred pred, std::chrono::milliseconds timeout = 2000ms) {
+  auto until = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < until) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(2ms);
+  }
+  return pred();
+}
+
+struct Sent {
+  std::string topic;
+  std::string text;
+  std::vector<std::string> to;
+  bool reliable;
+};
+
+class FakeTransport : public detail::Transport {
+ public:
+  explicit FakeTransport(std::string identity) : identity_(std::move(identity)) {}
+
+  void sendData(const std::string& topic, const std::vector<std::uint8_t>& data, const std::vector<std::string>& to,
+                bool reliable) override {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      sent.push_back({topic, std::string(data.begin(), data.end()), to, reliable});
+    }
+    if (drop) return;
+    if (auto peer = peerCore.lock()) {
+      if (!to.empty() && std::find(to.begin(), to.end(), peer->identity()) == to.end()) return;
+      Message m;
+      m.topic = topic;
+      m.from = spoofFrom ? *spoofFrom : identity_;
+      m.bytes = data;
+      peer->receive(m);
+    }
+  }
+  std::vector<Participant> participants() const override { return {}; }
+  std::vector<std::shared_ptr<RemoteVideo>> videos() const override { return {}; }
+  std::vector<std::shared_ptr<RemoteAudio>> sounds() const override { return {}; }
+  std::shared_ptr<LocalVideo> publishVideo(const FrameSource&, const detail::VideoPlan&, const std::string&) override {
+    throw Error("unsupported", "fake");
+  }
+  std::shared_ptr<LocalEncodedVideo> publishEncoded(const EncodedSource&, const detail::VideoPlan&,
+                                                    const std::string&) override {
+    throw Error("unsupported", "fake");
+  }
+  std::shared_ptr<LocalAudio> publishAudio(const AudioFormat&, const detail::AudioPlan&) override {
+    throw Error("unsupported", "fake");
+  }
+  void disconnect() override { disconnected = true; }
+
+  std::vector<Sent> sentCopy() {
+    std::lock_guard<std::mutex> lock(mu);
+    return sent;
+  }
+
+  std::string identity_;
+  std::weak_ptr<detail::Core> peerCore;
+  std::optional<std::string> spoofFrom;
+  std::atomic<bool> drop{false};
+  std::atomic<bool> disconnected{false};
+  std::mutex mu;
+  std::vector<Sent> sent;
+};
+
+Grant grantFor(const std::string& identity, std::vector<std::string> can = {"data.publish"}) {
+  Grant g;
+  g.transportKind = "livekit";
+  g.roomId = "room_1";
+  g.identity = identity;
+  g.can = std::move(can);
+  return g;
+}
+
+struct Side {
+  std::shared_ptr<detail::Core> core;
+  FakeTransport* transport;
+  std::unique_ptr<Connection> conn;
+};
+
+Side make(const std::string& identity, std::vector<std::string> can = {"data.publish"}) {
+  auto core = std::make_shared<detail::Core>(grantFor(identity, std::move(can)));
+  auto transport = std::make_unique<FakeTransport>(identity);
+  FakeTransport* raw = transport.get();
+  auto conn = std::make_unique<Connection>(core, std::move(transport));
+  return {core, raw, std::move(conn)};
+}
+
+void wire(Side& a, Side& b) {
+  a.transport->peerCore = b.core;
+  b.transport->peerCore = a.core;
+}
+
+Message msg(const std::string& topic, const std::string& text, std::optional<std::string> from = "pilot") {
+  Message m;
+  m.topic = topic;
+  m.from = std::move(from);
+  m.bytes.assign(text.begin(), text.end());
+  return m;
+}
+
+const char* EstopMeta = R"({"droidhub":{"v":1,"controller":null,"estop":{"at":"2026-12-29T10:00:00Z","reason":"test"}}})";
+const char* ClearMeta = R"({"droidhub":{"v":1,"controller":null,"estop":null}})";
+
+template <typename F>
+std::string codeOf(F fn) {
+  try {
+    fn();
+  } catch (const Error& e) {
+    return e.code();
+  }
+  return "";
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------- keys
+
+TEST_CASE("AUTH-1: a key is trimmed and must be a DroidHub key") {
+  CHECK(codeOf([] { DroidHub dh("foo"); }) == "invalid_key");
+  CHECK(codeOf([] { DroidHub dh(""); }) == "invalid_key");
+  CHECK(codeOf([] { DroidHub dh(static_cast<const char*>(nullptr)); }) == "invalid_key");
+  CHECK(codeOf([] { DroidHub dh(" dh_sk_abc\n"); }) == "");
+  CHECK(codeOf([] { DroidHub dh("dh_api_abc"); }) == "");
+}
+
+TEST_CASE("path segments are escaped like encodeURIComponent") {
+  CHECK(detail::seg("room_1") == "room_1");
+  CHECK(detail::seg("a b/c?") == "a%20b%2Fc%3F");
+  CHECK(detail::seg("it's(ok)!~*") == "it's(ok)!~*");
+}
+
+// ------------------------------------------------------- the room's state
+
+TEST_CASE("ESTOP-1/4: the e-stop comes from the room's metadata, and an unknown version fails safe") {
+  CHECK_FALSE(detail::estopFrom(""));
+  CHECK_FALSE(detail::estopFrom("not json"));
+  CHECK_FALSE(detail::estopFrom(ClearMeta));
+  CHECK_FALSE(detail::estopFrom(R"({"other":1})"));
+  auto e = detail::estopFrom(EstopMeta);
+  REQUIRE(e);
+  CHECK(e->at == "2026-12-29T10:00:00Z");
+  CHECK(e->reason == "test");
+  // No v at all (an older server): read as usual.
+  CHECK(detail::estopFrom(R"({"droidhub":{"estop":{"at":"t","reason":null}}})")->reason == std::nullopt);
+  // A version this SDK can't read: treated as e-stopped.
+  CHECK(detail::estopFrom(R"({"droidhub":{"v":2,"estop":null}})"));
+  CHECK(detail::estopFrom(R"({"droidhub":{"v":"1","estop":null}})"));
+}
+
+TEST_CASE("participants and capabilities come from metadata") {
+  CHECK_FALSE(detail::grantedCan(""));
+  CHECK_FALSE(detail::grantedCan(R"({"camera":"front"})"));
+  CHECK(*detail::grantedCan(R"({"can":["data.publish",3,"video.publish"]})") ==
+        std::vector<std::string>{"data.publish", "video.publish"});
+  auto p = detail::participantFrom("pilot", "", R"({"can":["data.publish"],"camera":"front"})");
+  CHECK(p.identity == "pilot");
+  CHECK_FALSE(p.name);
+  CHECK(p.video == "front");
+  CHECK(p.can.size() == 1);
+}
+
+TEST_CASE("CAP-1: capabilities follow the connection's own metadata, announced once per change") {
+  auto a = make("rover");
+  std::atomic<int> events{0};
+  std::vector<std::string> last;
+  std::mutex mu;
+  a.conn->onCapabilities([&](const std::vector<std::string>& can) {
+    std::lock_guard<std::mutex> lock(mu);
+    last = can;
+    ++events;
+  });
+  a.core->ownGrant(R"({"can":["data.publish"]})");  // same: nothing
+  a.core->ownGrant(R"({"can":["data.publish","video.publish"]})");
+  a.core->ownGrant(R"({"can":["video.publish","data.publish"]})");  // same set: nothing
+  CHECK(waitFor([&] { return events == 1; }));
+  std::this_thread::sleep_for(20ms);
+  CHECK(events == 1);
+  CHECK(a.conn->can().size() == 2);
+  a.core->ownGrant(R"({"camera":"x"})");  // doesn't say: nothing
+  std::this_thread::sleep_for(20ms);
+  CHECK(events == 1);
+}
+
+TEST_CASE("ESTOP-3: a change emits an event; the state at join is quiet") {
+  auto a = make("rover");
+  std::atomic<int> latched{0}, cleared{0};
+  a.conn->onEstop([&](const std::optional<Estop>& e) { e ? ++latched : ++cleared; });
+  a.core->roomMetadata(EstopMeta, true);
+  std::this_thread::sleep_for(20ms);
+  CHECK(latched == 0);
+  CHECK(a.conn->estop());
+  a.core->roomMetadata(ClearMeta);
+  a.core->roomMetadata(ClearMeta);  // no change
+  a.core->roomMetadata(EstopMeta);
+  CHECK(waitFor([&] { return cleared == 1 && latched == 1; }));
+}
+
+// ------------------------------------------------------------------- data
+
+TEST_CASE("DATA-5: sending refuses in order: ended, capability, e-stop, then topic and size") {
+  SUBCASE("capability") {
+    auto a = make("viewer", {"video.receive"});
+    auto err = codeOf([&] { a.conn->data.send("drive", "x"); });
+    CHECK(err == "insufficient_capability");
+    try {
+      a.conn->data.send("drive", "x");
+    } catch (const Error& e) {
+      CHECK(e.status() == 403);
+    }
+    CHECK(a.transport->sentCopy().empty());
+  }
+  SUBCASE("e-stop before topic checks") {
+    auto a = make("rover");
+    a.core->roomMetadata(EstopMeta, true);
+    CHECK(codeOf([&] { a.conn->data.send("dh.x", "x"); }) == "estopped");
+    CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "estopped");
+  }
+  SUBCASE("topics and sizes") {
+    auto a = make("rover");
+    CHECK(codeOf([&] { a.conn->data.send("dh.hb", "x"); }) == "invalid_request");
+    CHECK(codeOf([&] { a.conn->data.send("", "x"); }) == "invalid_request");
+    CHECK(codeOf([&] { a.conn->data.send(std::string(129, 't'), "x"); }) == "invalid_request");
+    CHECK(codeOf([&] { a.conn->data.send(std::string(128, 't'), "x"); }) == "");
+    CHECK(codeOf([&] { a.conn->data.send("big", std::string(15 * 1024 + 1, 'x')); }) == "payload_too_large");
+    CHECK(codeOf([&] { a.conn->data.send("big", std::string(15 * 1024, 'x')); }) == "");
+    CHECK(a.transport->sentCopy().size() == 2);
+  }
+  SUBCASE("ended") {
+    auto a = make("rover");
+    a.conn->disconnect();
+    CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "not_connected");
+  }
+}
+
+TEST_CASE("DATA-1: options reach the transport") {
+  auto a = make("rover");
+  SendOptions lossy;
+  lossy.reliable = false;
+  lossy.to = std::vector<std::string>{"pilot"};
+  a.conn->data.sendJson("telemetry", Json{{"volts", 11.7}}, lossy);
+  auto sent = a.transport->sentCopy();
+  REQUIRE(sent.size() == 1);
+  CHECK(sent[0].topic == "telemetry");
+  CHECK(sent[0].text == R"({"volts":11.7})");
+  CHECK_FALSE(sent[0].reliable);
+  CHECK(sent[0].to == std::vector<std::string>{"pilot"});
+}
+
+TEST_CASE("DATA-2: dh.* reaches only its exact handler; * sees the rest") {
+  auto a = make("rover");
+  std::atomic<int> drive{0}, every{0}, hb{0};
+  a.conn->data.on("drive", [&](const Message& m) {
+    CHECK(m.json()["l"] == 1);
+    ++drive;
+  });
+  Off off = a.conn->data.on("*", [&](const Message&) { ++every; });
+  a.conn->data.on("dh.hb", [&](const Message&) { ++hb; });
+  a.core->receive(msg("drive", R"({"l":1})"));
+  a.core->receive(msg("dh.hb", R"({"hb":1})"));
+  a.core->receive(msg("other", "x"));
+  CHECK(waitFor([&] { return drive == 1 && hb == 1 && every == 2; }));
+  off();
+  off();  // twice is fine
+  a.core->receive(msg("other", "x"));
+  std::this_thread::sleep_for(20ms);
+  CHECK(every == 2);
+}
+
+TEST_CASE("Message::json throws invalid_request for text that isn't JSON") {
+  CHECK(codeOf([] { msg("t", "{nope").json(); }) == "invalid_request");
+}
+
+// -------------------------------------------------------------------- RPC
+
+TEST_CASE("RPC-1/2: calls both ways, with codes passed through") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  b.conn->rpc.handle("battery", [](const Json& payload, const RpcContext& ctx) {
+    return Json{{"volts", 11.7}, {"asked", payload.value("n", 0)}, {"by", ctx.from}};
+  });
+  b.conn->rpc.handle("busy", [](const Json&, const RpcContext&) -> Json { throw Error("busy", "Calibrating."); });
+  b.conn->rpc.handle("crash", [](const Json&, const RpcContext&) -> Json { throw std::runtime_error("boom"); });
+  b.conn->rpc.handle("bad", [](const Json&, const RpcContext&) -> Json { return std::string("\xff\xfe"); });
+
+  auto answer = a.conn->rpc.call("rover", "battery", Json{{"n", 3}}).get();
+  CHECK(answer["volts"] == 11.7);
+  CHECK(answer["asked"] == 3);
+  CHECK(answer["by"] == "pilot");
+
+  auto codeOfCall = [&](const std::string& method) {
+    try {
+      a.conn->rpc.call("rover", method).get();
+    } catch (const Error& e) {
+      return std::make_pair(e.code(), std::string(e.what()));
+    }
+    return std::make_pair(std::string(), std::string());
+  };
+  CHECK(codeOfCall("busy") == std::make_pair(std::string("busy"), std::string("Calibrating.")));
+  CHECK(codeOfCall("crash").first == "rpc_error");
+  CHECK(codeOfCall("crash").second == "boom");
+  CHECK(codeOfCall("nope").first == "rpc_unknown_method");
+  CHECK(codeOfCall("bad").first == "rpc_error");  // a result that can't be encoded
+
+  // The request went to the callee only, reliably, on dh.rpc.
+  auto first = a.transport->sentCopy().front();
+  CHECK(first.topic == "dh.rpc");
+  CHECK(first.reliable);
+  CHECK(first.to == std::vector<std::string>{"rover"});
+  auto env = Json::parse(first.text);
+  CHECK(env["rpc"] == 1);
+  CHECK(env["kind"] == "req");
+  CHECK(env["from"] == "pilot");
+  CHECK(env["method"] == "battery");
+}
+
+TEST_CASE("RPC-2: a call times out with rpc_timeout") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  a.transport->drop = true;
+  auto started = std::chrono::steady_clock::now();
+  CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery", nullptr, 50).get(); }) == "rpc_timeout");
+  CHECK(std::chrono::steady_clock::now() - started >= 45ms);
+}
+
+TEST_CASE("RPC-3: only the callee's answer resolves a call") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  b.conn->rpc.handle("battery", [](const Json&, const RpcContext&) { return Json(1); });
+  b.transport->spoofFrom = "someone-else";
+  CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery", nullptr, 100).get(); }) == "rpc_timeout");
+}
+
+TEST_CASE("RPC-4: calls refuse while e-stopped and fail when the link ends") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  a.core->roomMetadata(EstopMeta, true);
+  CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery").get(); }) == "estopped");
+  a.core->roomMetadata(ClearMeta, true);
+
+  a.transport->drop = true;
+  auto pending = a.conn->rpc.call("rover", "battery");
+  a.core->link(ConnectionState::Disconnected, "network");
+  CHECK(codeOf([&] { pending.get(); }) == "not_connected");
+}
+
+TEST_CASE("a handler can wait on a call of its own") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  a.conn->rpc.handle("ack", [](const Json& p, const RpcContext&) { return p; });
+  b.conn->rpc.handle("relay", [&](const Json&, const RpcContext& ctx) {
+    return b.conn->rpc.call(ctx.from, "ack", Json{{"seq", 7}}, 2000).get();
+  });
+  auto answer = a.conn->rpc.call("rover", "relay", nullptr, 3000).get();
+  CHECK(answer["seq"] == 7);
+}
+
+TEST_CASE("a handler that throws doesn't stop the event thread") {
+  auto a = make("rover");
+  std::atomic<int> after{0};
+  a.conn->data.on("t", [](const Message&) { throw std::runtime_error("app bug"); });
+  a.conn->data.on("u", [&](const Message&) { ++after; });
+  a.core->receive(msg("t", "x"));
+  a.core->receive(msg("u", "x"));
+  CHECK(waitFor([&] { return after == 1; }));
+}
+
+// --------------------------------------------------------------- failsafe
+
+namespace {
+struct Watch {
+  std::mutex mu;
+  std::vector<std::string> log;
+  void add(std::string s) {
+    std::lock_guard<std::mutex> lock(mu);
+    log.push_back(std::move(s));
+  }
+  std::vector<std::string> get() {
+    std::lock_guard<std::mutex> lock(mu);
+    return log;
+  }
+  size_t size() { return get().size(); }
+};
+void listen(Failsafe& f, Watch& w) {
+  f.onStop([&w](FailsafeReason r) { w.add(std::string("stop ") + toString(r)); });
+  f.onResume([&w] { w.add("resume"); });
+}
+}  // namespace
+
+TEST_CASE("FS-3: idle, active on input, stopped after silence, active again on input") {
+  auto a = make("rover");
+  FailsafeOptions options;
+  options.topics = std::vector<std::string>{"drive"};
+  options.timeoutMs = 60;
+  auto f = a.conn->failsafe(options);
+  Watch w;
+  listen(f, w);
+  CHECK((f.state() == FailsafeState::Idle));
+  std::this_thread::sleep_for(100ms);  // silence before any input doesn't stop it
+  CHECK(w.size() == 0);
+  a.core->receive(msg("telemetry", "x"));  // not a watched topic
+  a.core->receive(msg("dh.hb", "x"));      // FS-2: never input
+  std::this_thread::sleep_for(20ms);
+  CHECK((f.state() == FailsafeState::Idle));
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return f.state() == FailsafeState::Active; }));
+  CHECK(waitFor([&] { return w.get() == std::vector<std::string>{"stop timeout"}; }));
+  CHECK((f.reason() == FailsafeReason::Timeout));
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return w.size() == 2; }));
+  CHECK(w.get()[1] == "resume");
+}
+
+TEST_CASE("FS-3: the sender leaving stops it") {
+  auto a = make("rover");
+  FailsafeOptions options;
+  options.timeoutMs = 0;  // no timer
+  auto f = a.conn->failsafe(options);
+  Watch w;
+  listen(f, w);
+  a.core->receive(msg("drive", "x", "pilot"));
+  CHECK(waitFor([&] { return f.active(); }));
+  a.core->participantLeft(Participant{"someone-else", {}, {}, {}});
+  std::this_thread::sleep_for(30ms);
+  CHECK(f.active());
+  a.core->participantLeft(Participant{"pilot", {}, {}, {}});
+  CHECK(waitFor([&] { return w.get() == std::vector<std::string>{"stop sender_left"}; }));
+}
+
+TEST_CASE("FS-4/5: e-stop and link stop it; only input brings it back") {
+  auto a = make("rover");
+  auto f = a.conn->failsafe();
+  Watch w;
+  listen(f, w);
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return f.active(); }));
+  a.core->roomMetadata(EstopMeta);
+  CHECK(waitFor([&] { return w.size() == 1; }));
+  CHECK(w.get()[0] == "stop estop");
+  a.core->receive(msg("drive", "x"));  // ignored while e-stopped
+  a.core->roomMetadata(ClearMeta);     // clearing doesn't resume
+  std::this_thread::sleep_for(30ms);
+  CHECK((f.state() == FailsafeState::Stopped));
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return w.size() == 2; }));
+  a.core->link(ConnectionState::Reconnecting);
+  CHECK(waitFor([&] { return w.size() == 3; }));
+  CHECK(w.get()[2] == "stop reconnecting");
+  a.core->link(ConnectionState::Connected);  // coming back doesn't resume
+  std::this_thread::sleep_for(30ms);
+  CHECK((f.state() == FailsafeState::Stopped));
+  a.core->link(ConnectionState::Disconnected, "network");
+  std::this_thread::sleep_for(30ms);
+  CHECK(w.size() == 3);  // already stopped: one stop per stop
+}
+
+TEST_CASE("FS-4: made in an e-stopped room, it announces its stop once") {
+  auto a = make("rover");
+  a.core->roomMetadata(EstopMeta, true);
+  auto f = a.conn->failsafe();
+  Watch w;
+  listen(f, w);
+  CHECK((f.state() == FailsafeState::Stopped));
+  CHECK(waitFor([&] { return w.size() == 1; }));
+  std::this_thread::sleep_for(20ms);
+  CHECK(w.get() == std::vector<std::string>{"stop estop"});
+}
+
+TEST_CASE("FS-1: a negative timeout is refused; * means every topic") {
+  auto a = make("rover");
+  FailsafeOptions bad;
+  bad.timeoutMs = -1;
+  CHECK(codeOf([&] { a.conn->failsafe(bad); }) == "invalid_request");
+  FailsafeOptions every;
+  every.topics = std::vector<std::string>{"*"};
+  auto f = a.conn->failsafe(every);
+  a.core->receive(msg("anything", "x"));
+  CHECK(waitFor([&] { return f.active(); }));
+}
+
+// ------------------------------------------------------------------ link
+
+TEST_CASE("LINK-1: disconnect() ends it for good with reason client") {
+  auto a = make("rover");
+  std::string reason;
+  std::atomic<int> count{0};
+  std::mutex mu;
+  a.conn->onDisconnected([&](const std::string& r) {
+    std::lock_guard<std::mutex> lock(mu);
+    reason = r;
+    ++count;
+  });
+  a.conn->disconnect();
+  a.conn->disconnect();
+  CHECK(a.transport->disconnected);
+  CHECK(waitFor([&] { return count == 1; }));
+  CHECK(reason == "client");
+  a.core->link(ConnectionState::Connected);  // nothing comes back from disconnected
+  CHECK((a.conn->state() == ConnectionState::Disconnected));
+}
+
+TEST_CASE("destroying a connection runs its last events first") {
+  std::atomic<int> count{0};
+  {
+    auto a = make("rover");
+    a.conn->onDisconnected([&](const std::string&) { ++count; });
+  }
+  CHECK(count == 1);
+}
+
+// ------------------------------------------------------------------ media
+
+TEST_CASE("video plans follow the room, scaled by the options") {
+  Json room = {{"resolution", "720p"}, {"width", 1280},          {"height", 720},    {"framerate", 30},
+               {"maxBitrateKbps", 2000}, {"codec", "auto"}, {"simulcast", true}, {"priority", "balanced"}};
+  auto plan = detail::videoPlan(room, {});
+  CHECK(plan.width == 1280);
+  CHECK(plan.maxBitrateKbps == 2000);
+  CHECK_FALSE(plan.codec);  // auto
+  CHECK(plan.simulcast == true);
+
+  VideoOptions bigger;
+  bigger.resolution = "1080p";
+  plan = detail::videoPlan(room, bigger);
+  CHECK(plan.width == 1920);
+  CHECK(plan.maxBitrateKbps == 3529);  // 2000 * 3000 / 1700, rounded
+
+  VideoOptions faster;
+  faster.framerate = 60;
+  CHECK(detail::videoPlan(nullptr, faster).maxBitrateKbps == 2550);  // auto 720p at 60 fps
+
+  VideoOptions own;
+  own.maxBitrateKbps = 900;
+  own.codec = "h264";
+  plan = detail::videoPlan(room, own);
+  CHECK(plan.maxBitrateKbps == 900);
+  CHECK(plan.codec == "h264");
+
+  CHECK_FALSE(detail::videoPlan(nullptr, {}).maxBitrateKbps);
+  VideoOptions bad;
+  bad.codec = "mpeg2";
+  CHECK(codeOf([&] { detail::videoPlan(room, bad); }) == "invalid_request");
+  bad = {};
+  bad.framerate = 0;
+  CHECK(codeOf([&] { detail::videoPlan(room, bad); }) == "invalid_request");
+}
+
+TEST_CASE("audio plans") {
+  Json room = {{"quality", "speech"}, {"maxBitrateKbps", 24}, {"dtx", true}};
+  auto plan = detail::audioPlan(room, {});
+  CHECK(plan.maxBitrateKbps == 24);
+  CHECK(plan.stereo == false);
+  CHECK(plan.dtx == true);
+  AudioOptions music;
+  music.quality = "music_stereo";
+  plan = detail::audioPlan(room, music);
+  CHECK(plan.maxBitrateKbps == 64);
+  CHECK(plan.stereo == true);
+  AudioOptions bad;
+  bad.quality = "loud";
+  CHECK(codeOf([&] { detail::audioPlan(room, bad); }) == "invalid_request");
+}
+
+TEST_CASE("CAP-3: publishing without the capability fails locally") {
+  auto a = make("rover", {"data.publish"});
+  CHECK(codeOf([&] { a.conn->video.publish({640, 480}); }) == "insufficient_capability");
+  CHECK(codeOf([&] { a.conn->video.publishEncoded({Codec::H264, 640, 480}); }) == "insufficient_capability");
+  CHECK(codeOf([&] { a.conn->audio.publish({48000, 1}); }) == "insufficient_capability");
+}

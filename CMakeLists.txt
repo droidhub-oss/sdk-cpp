@@ -1,0 +1,117 @@
+cmake_minimum_required(VERSION 3.20)
+project(DroidHub VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  set(DROIDHUB_TOP_LEVEL ON)
+else()
+  set(DROIDHUB_TOP_LEVEL OFF)
+endif()
+
+option(DROIDHUB_BUILD_TESTS "Build the unit tests" ${DROIDHUB_TOP_LEVEL})
+option(DROIDHUB_BUILD_EXAMPLES "Build the examples" ${DROIDHUB_TOP_LEVEL})
+option(DROIDHUB_FETCH_LIVEKIT "Download LiveKit's prebuilt C++ SDK when find_package(LiveKit) doesn't find one" ON)
+set(DROIDHUB_LIVEKIT_VERSION "1.15.0" CACHE STRING "LiveKit C++ SDK version to download")
+
+include(FetchContent)
+
+# ---------------------------------------------------------------- dependencies
+
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+  FetchContent_Declare(nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  set(JSON_Install ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+find_package(CURL REQUIRED)
+
+find_package(LiveKit CONFIG QUIET)
+if(NOT LiveKit_FOUND)
+  if(NOT DROIDHUB_FETCH_LIVEKIT)
+    message(FATAL_ERROR "LiveKit's C++ SDK wasn't found. Point CMAKE_PREFIX_PATH at it, or turn DROIDHUB_FETCH_LIVEKIT on.")
+  endif()
+  include(cmake/FetchLiveKit.cmake)
+  droidhub_fetch_livekit(${DROIDHUB_LIVEKIT_VERSION})
+  find_package(LiveKit CONFIG REQUIRED)
+endif()
+
+# --------------------------------------------------------------------- library
+
+# Everything but the transport: no LiveKit, so the unit tests build without it.
+set(DROIDHUB_BASE_SOURCES
+  src/client.cpp
+  src/connection.cpp
+  src/core.cpp
+  src/failsafe.cpp
+  src/http.cpp
+  src/media_plan.cpp
+  src/types.cpp)
+
+add_library(droidhub ${DROIDHUB_BASE_SOURCES} src/livekit_transport.cpp)
+add_library(DroidHub::droidhub ALIAS droidhub)
+target_include_directories(droidhub
+  PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
+  PRIVATE src)
+target_link_libraries(droidhub
+  PUBLIC nlohmann_json::nlohmann_json
+  PRIVATE CURL::libcurl LiveKit::livekit)
+find_package(Threads REQUIRED)
+target_link_libraries(droidhub PUBLIC Threads::Threads)
+set_target_properties(droidhub PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 0)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(droidhub PRIVATE -Wall -Wextra)
+endif()
+
+# ------------------------------------------------------------------ examples
+
+if(DROIDHUB_BUILD_EXAMPLES)
+  foreach(example rover camera)
+    add_executable(${example} examples/${example}.cpp)
+    target_link_libraries(${example} PRIVATE DroidHub::droidhub)
+  endforeach()
+endif()
+
+# --------------------------------------------------------------------- tests
+
+if(DROIDHUB_BUILD_TESTS)
+  enable_testing()
+  FetchContent_Declare(doctest
+    URL https://github.com/doctest/doctest/archive/refs/tags/v2.4.12.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR do-not-build)
+  FetchContent_MakeAvailable(doctest)
+  add_executable(droidhub_tests tests/test_main.cpp ${DROIDHUB_BASE_SOURCES})
+  target_include_directories(droidhub_tests PRIVATE include src tests ${doctest_SOURCE_DIR})
+  target_link_libraries(droidhub_tests PRIVATE nlohmann_json::nlohmann_json CURL::libcurl Threads::Threads)
+  add_test(NAME droidhub_tests COMMAND droidhub_tests)
+  # The device side of the end-to-end test against a real server (tests/e2e.py).
+  add_executable(droidhub_e2e_device tests/e2e_device.cpp)
+  target_link_libraries(droidhub_e2e_device PRIVATE DroidHub::droidhub)
+endif()
+
+# ------------------------------------------------------------------- install
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+install(TARGETS droidhub EXPORT DroidHubTargets
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY include/droidhub DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT DroidHubTargets NAMESPACE DroidHub:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DroidHub)
+configure_package_config_file(cmake/DroidHubConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/DroidHubConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DroidHub)
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/DroidHubConfigVersion.cmake
+  COMPATIBILITY SameMinorVersion)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/DroidHubConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/DroidHubConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DroidHub)
