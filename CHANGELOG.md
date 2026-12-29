@@ -4,12 +4,9 @@ Every version of the library, newest first.
 
 ## [Unreleased]
 
-- Every API request sends `DroidHub-SDK: cpp/<version>`, so the API knows which SDK called.
-- A request that times out says so in its `network_error` message. A negative `timeoutSeconds` is refused with `invalid_request`; it used to mean no limit.
-
 ## [0.1.0] - 2026-12-29
 
-First version: the C++ twin of `@droidhub/sdk` 0.8.0 and the Python SDK.
+First version: the C++ twin of `@droidhub/sdk` 0.9.0 and the Python SDK.
 
 - Join a room with a stream key (`dh.connect()`) or an API key and an identity.
 - Data on topics, reliable or lossy, to everyone or to some; `dh.` topics reserved.
@@ -18,5 +15,9 @@ First version: the C++ twin of `@droidhub/sdk` 0.8.0 and the Python SDK.
 - Audio: publish and receive 16-bit PCM.
 - The room's e-stop, capabilities that follow the server, participants, the link's state.
 - A failsafe that stops on silence, the sender leaving, the e-stop or the link.
-- Rooms, grants, whoami and the e-stop over the REST API, with the platform's retry rules.
+- Rooms, grants, whoami and the e-stop over the REST API, with the platform's retry rules and a 60-second timeout (`ClientOptions::timeoutSeconds`).
+- Every API request names the SDK: `DroidHub-SDK: cpp/<version>`.
+- A room whose safety state this version can't read counts as e-stopped.
 - Passes the SDK conformance suite (phase 1) and an end-to-end test against a real server.
+
+[0.1.0]: https://github.com/droidhub-oss/sdk-cpp/releases/tag/v0.1.0
