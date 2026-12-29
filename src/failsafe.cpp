@@ -91,8 +91,9 @@ void FailsafeImpl::input(const Message& message) {
   if (topics_ && !topics_->count(message.topic)) return;
   auto core = core_.lock();
   if (!core) return;
-  // Nothing moves while the link is down or the room is e-stopped, whatever arrives.
-  if (core->state() != ConnectionState::Connected || core->estop()) return;
+  // Nothing moves while the link is down or the room is e-stopped, whatever arrives:
+  // as of when it arrived, not as of now.
+  if (!core->safeForInput()) return;
   bool resume = false;
   {
     std::lock_guard<std::mutex> lock(mu_);

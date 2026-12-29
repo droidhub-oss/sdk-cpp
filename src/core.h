@@ -99,6 +99,14 @@ class Core : public std::enable_shared_from_this<Core> {
 
   Dispatcher& events() { return events_; }
 
+  /**
+   * The e-stop and the link as of the event being handled now: event thread
+   * only. The getters above say the latest; these follow the events in order,
+   * so a message that arrived while the room was e-stopped is judged as such
+   * even if the clear has come in since.
+   */
+  bool safeForInput() const { return orderedState_ == ConnectionState::Connected && !orderedEstopped_; }
+
  private:
   struct DataHandler {
     std::uint64_t id;
@@ -136,6 +144,10 @@ class Core : public std::enable_shared_from_this<Core> {
 
   std::mutex callsMu_;
   std::map<std::string, PendingCall> calls_;
+
+  // Event thread only (see safeForInput()).
+  ConnectionState orderedState_ = ConnectionState::Connected;
+  bool orderedEstopped_ = false;
 
   std::atomic<bool> closed_{false};
   Dispatcher events_;

@@ -389,7 +389,10 @@ void Core::roomMetadata(const std::string& metadata, bool quiet) {
     if (sameEstop(estop, estop_)) return;
     estop_ = estop;
   }
-  if (!quiet) events_.post([this, estop] { estopChanged.emit(estop); });
+  events_.post([this, estop, quiet] {
+    orderedEstopped_ = estop.has_value();
+    if (!quiet) estopChanged.emit(estop);
+  });
 }
 
 void Core::link(ConnectionState state, const std::string& reason) {
@@ -399,12 +402,21 @@ void Core::link(ConnectionState state, const std::string& reason) {
     state_ = state;
   }
   if (state == ConnectionState::Reconnecting) {
-    events_.post([this] { reconnecting.emit(); });
+    events_.post([this] {
+      orderedState_ = ConnectionState::Reconnecting;
+      reconnecting.emit();
+    });
   } else if (state == ConnectionState::Connected) {
-    events_.post([this] { reconnected.emit(); });
+    events_.post([this] {
+      orderedState_ = ConnectionState::Connected;
+      reconnected.emit();
+    });
   } else {
     failCalls("not_connected", "The connection ended before the answer came.");
-    events_.post([this, reason] { disconnected.emit(reason); });
+    events_.post([this, reason] {
+      orderedState_ = ConnectionState::Disconnected;
+      disconnected.emit(reason);
+    });
   }
 }
 

@@ -486,6 +486,25 @@ TEST_CASE("FS-4/5: e-stop and link stop it; only input brings it back") {
   CHECK(w.size() == 3);  // already stopped: one stop per stop
 }
 
+TEST_CASE("FS-2: input that arrived while e-stopped stays ignored after the clear") {
+  auto a = make("rover");
+  auto f = a.conn->failsafe();
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return f.active(); }));
+  a.core->roomMetadata(EstopMeta);
+  CHECK(waitFor([&] { return f.state() == FailsafeState::Stopped; }));
+  // Hold the event thread so the message and the clear queue up behind it, in that order.
+  std::promise<void> release;
+  auto held = release.get_future().share();
+  a.core->events().post([held] { held.wait(); });
+  a.core->receive(msg("drive", "x"));  // arrives while e-stopped
+  a.core->roomMetadata(ClearMeta);     // the clear comes in after it
+  release.set_value();
+  std::this_thread::sleep_for(50ms);
+  CHECK((f.state() == FailsafeState::Stopped));
+  CHECK((f.reason() == FailsafeReason::Estop));
+}
+
 TEST_CASE("FS-4: made in an e-stopped room, it announces its stop once") {
   auto a = make("rover");
   a.core->roomMetadata(EstopMeta, true);
