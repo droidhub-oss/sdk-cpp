@@ -22,6 +22,7 @@
 namespace droidhub::detail {
 
 class Transport;
+struct FailsafeImpl;
 
 inline constexpr const char* RpcTopic = "dh.rpc";
 inline constexpr const char* ReservedTopicPrefix = "dh.";
@@ -106,6 +107,9 @@ class Core : public std::enable_shared_from_this<Core> {
    * even if the clear has come in since.
    */
   bool safeForInput() const { return orderedState_ == ConnectionState::Connected && !orderedEstopped_; }
+  ConnectionState orderedState() const { return orderedState_; }
+  bool orderedEstopped() const { return orderedEstopped_; }
+  bool closed() const { return closed_; }
 
  private:
   struct DataHandler {
@@ -144,6 +148,10 @@ class Core : public std::enable_shared_from_this<Core> {
 
   std::mutex callsMu_;
   std::map<std::string, PendingCall> calls_;
+
+  /** The failsafes made on this connection: kept alive until it ends, whether or not the app keeps its handle. */
+  std::mutex failsafesMu_;
+  std::vector<std::shared_ptr<FailsafeImpl>> failsafes_;
 
   // Event thread only (see safeForInput()).
   ConnectionState orderedState_ = ConnectionState::Connected;

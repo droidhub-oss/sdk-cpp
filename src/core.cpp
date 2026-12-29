@@ -184,13 +184,20 @@ void Core::deliver(const Message& message) {
     }
   }
   // Only a handler for that exact topic sees a reserved one: never "*", never a failsafe.
+  auto call = [&](const std::shared_ptr<std::function<void(const Message&)>>& fn) {
+    try {
+      (*fn)(message);
+    } catch (...) {
+      // One handler that throws doesn't keep the message from the others.
+    }
+  };
   if (isReservedTopic(message.topic)) {
-    for (auto& fn : exact) (*fn)(message);
+    for (auto& fn : exact) call(fn);
     return;
   }
   input.emit(message);
-  for (auto& fn : exact) (*fn)(message);
-  for (auto& fn : every) (*fn)(message);
+  for (auto& fn : exact) call(fn);
+  for (auto& fn : every) call(fn);
 }
 
 // ------------------------------------------------------------------- RPC
@@ -274,7 +281,9 @@ std::future<Json> Core::call(const std::string& identity, const std::string& met
 
 void Core::receiveRpc(const Message& message) {
   Json envelope = Json::parse(message.bytes.begin(), message.bytes.end(), nullptr, false);
-  if (!envelope.is_object() || envelope.value("rpc", 0) != 1) return;
+  if (!envelope.is_object()) return;
+  auto rpc = envelope.find("rpc");
+  if (rpc == envelope.end() || !rpc->is_number_integer() || rpc->get<long long>() != 1) return;
   auto idIt = envelope.find("id");
   if (idIt == envelope.end() || !idIt->is_string()) return;
   const std::string id = idIt->get<std::string>();
@@ -292,7 +301,8 @@ void Core::receiveRpc(const Message& message) {
       calls_.erase(it);
     }
     timers_.cancel(call.timer);
-    if (envelope.value("ok", false)) {
+    auto ok = envelope.find("ok");
+    if (ok != envelope.end() && ok->is_boolean() && ok->get<bool>()) {
       call.promise->set_value(envelope.contains("payload") ? envelope["payload"] : Json(nullptr));
     } else {
       Json error = envelope.contains("error") && envelope["error"].is_object() ? envelope["error"] : Json::object();
@@ -305,9 +315,10 @@ void Core::receiveRpc(const Message& message) {
     return;
   }
   if (kind == "req") {
-    std::string sender = message.from.value_or(
-        envelope.contains("from") && envelope["from"].is_string() ? envelope["from"].get<std::string>() : "");
-    events_.post([this, envelope = std::move(envelope), sender] { answer(envelope, sender); });
+    // The caller is who the media server says sent it, never what the request claims (DATA-4):
+    // a request whose sender isn't known yet goes unanswered, and its caller times out.
+    if (!message.from || message.from->empty()) return;
+    events_.post([this, envelope = std::move(envelope), sender = *message.from] { answer(envelope, sender); });
   }
 }
 
@@ -444,7 +455,24 @@ void Core::audioEnded(std::shared_ptr<RemoteAudio> audio) {
 
 Failsafe Core::failsafe(const FailsafeOptions& options) {
   auto impl = std::make_shared<FailsafeImpl>(shared_from_this(), options);
-  impl->start();
+  {
+    std::lock_guard<std::mutex> lock(failsafesMu_);
+    failsafes_.push_back(impl);
+  }
+  // Start on the event thread, between events: it reads the state as of the events
+  // handled so far and subscribes before the next one.
+  if (events_.onThread()) {
+    impl->start();
+  } else {
+    auto done = std::make_shared<std::promise<void>>();
+    auto started = done->get_future();
+    if (events_.post([impl, done] {
+          impl->start();
+          done->set_value();
+        }))
+      started.wait();
+    if (!impl->started()) impl->start();  // the connection ended first
+  }
   return Failsafe(impl);
 }
 
@@ -459,6 +487,12 @@ void Core::close() {
   }
   events_.stop();
   timers_.stop();
+  std::vector<std::shared_ptr<FailsafeImpl>> failsafes;
+  {
+    std::lock_guard<std::mutex> lock(failsafesMu_);
+    failsafes.swap(failsafes_);
+  }
+  for (auto& f : failsafes) f->close();
 }
 
 }  // namespace droidhub::detail

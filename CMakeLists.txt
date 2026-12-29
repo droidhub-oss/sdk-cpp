@@ -40,6 +40,12 @@ if(NOT LiveKit_FOUND)
   droidhub_fetch_livekit(${DROIDHUB_LIVEKIT_VERSION})
   find_package(LiveKit CONFIG REQUIRED)
 endif()
+# A LiveKit this build downloaded (now or on an earlier configure) is installed along with DroidHub.
+get_filename_component(_livekit_root "${LiveKit_DIR}/../../.." ABSOLUTE)
+string(FIND "${_livekit_root}" "${CMAKE_BINARY_DIR}/" _in_build)
+if(_in_build EQUAL 0)
+  set(DROIDHUB_LIVEKIT_ROOT "${_livekit_root}")
+endif()
 
 # --------------------------------------------------------------------- library
 
@@ -64,6 +70,12 @@ target_link_libraries(droidhub
 find_package(Threads REQUIRED)
 target_link_libraries(droidhub PUBLIC Threads::Threads)
 set_target_properties(droidhub PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION 0)
+# A shared libdroidhub finds LiveKit's libraries beside it once installed.
+if(APPLE)
+  set_target_properties(droidhub PROPERTIES INSTALL_RPATH "@loader_path")
+else()
+  set_target_properties(droidhub PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(droidhub PRIVATE -Wall -Wextra)
@@ -105,6 +117,11 @@ install(TARGETS droidhub EXPORT DroidHubTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY include/droidhub DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(DROIDHUB_LIVEKIT_ROOT)
+  # The LiveKit SDK this build downloaded: its libraries, headers and CMake package.
+  install(DIRECTORY ${DROIDHUB_LIVEKIT_ROOT}/lib/ DESTINATION ${CMAKE_INSTALL_LIBDIR} USE_SOURCE_PERMISSIONS)
+  install(DIRECTORY ${DROIDHUB_LIVEKIT_ROOT}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
 install(EXPORT DroidHubTargets NAMESPACE DroidHub:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/DroidHub)
 configure_package_config_file(cmake/DroidHubConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/DroidHubConfig.cmake

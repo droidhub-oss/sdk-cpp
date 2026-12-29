@@ -28,8 +28,14 @@ class Hub {
     };
   }
 
+  /** Calls every handler; one that throws doesn't keep the rest (a failsafe among them) from hearing it. */
   void emit(Args... args) const {
-    for (auto& handler : state_->snapshot()) handler(args...);
+    for (auto& handler : state_->snapshot()) {
+      try {
+        handler(args...);
+      } catch (...) {
+      }
+    }
   }
 
   bool empty() const { return state_->snapshot().empty(); }

@@ -1,10 +1,11 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(nlohmann_json 3.11)
+# Installed beside DroidHub when its build downloaded them; anywhere on CMAKE_PREFIX_PATH otherwise.
+find_dependency(nlohmann_json 3.11 HINTS "${PACKAGE_PREFIX_DIR}/share/cmake/nlohmann_json" "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/cmake/nlohmann_json")
 find_dependency(CURL)
 find_dependency(Threads)
-find_dependency(LiveKit CONFIG)
+find_dependency(LiveKit CONFIG HINTS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_LIBDIR@/cmake/LiveKit")
 
 include("${CMAKE_CURRENT_LIST_DIR}/DroidHubTargets.cmake")
 check_required_components(DroidHub)

@@ -119,6 +119,9 @@ Json Http::attempt(const std::string& method, const std::string& path, const std
   if (body) {
     payload = body->dump();
     headers = curl_slist_append(headers, "Content-Type: application/json");
+  } else {
+    // libcurl adds a form Content-Type to a POST; a request without a body sends none (AUTH-2).
+    headers = curl_slist_append(headers, "Content-Type:");
   }
   std::unique_ptr<curl_slist, void (*)(curl_slist*)> headerGuard(headers, curl_slist_free_all);
 

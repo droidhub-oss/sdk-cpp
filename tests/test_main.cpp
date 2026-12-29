@@ -529,6 +529,75 @@ TEST_CASE("FS-1: a negative timeout is refused; * means every topic") {
   CHECK(waitFor([&] { return f.active(); }));
 }
 
+// ------------------------------------------------- review regressions
+
+TEST_CASE("a throwing app handler doesn't keep the failsafe from the e-stop or the end") {
+  auto a = make("rover");
+  a.conn->onEstop([](const std::optional<Estop>&) { throw std::runtime_error("app bug"); });
+  a.conn->onDisconnected([](const std::string&) { throw std::runtime_error("app bug"); });
+  auto f = a.conn->failsafe();
+  Watch w;
+  listen(f, w);
+  a.core->receive(msg("drive", "x"));
+  CHECK(waitFor([&] { return f.active(); }));
+  a.core->roomMetadata(EstopMeta);
+  CHECK(waitFor([&] { return w.size() == 1; }));
+  CHECK(w.get()[0] == "stop estop");
+}
+
+TEST_CASE("dropping the failsafe handle doesn't turn it off") {
+  auto a = make("rover");
+  std::atomic<int> stops{0};
+  a.conn->failsafe().onStop([&](FailsafeReason) { ++stops; });  // handle dropped at once
+  a.core->receive(msg("drive", "x"));
+  std::this_thread::sleep_for(20ms);
+  a.core->roomMetadata(EstopMeta);
+  CHECK(waitFor([&] { return stops == 1; }));
+}
+
+TEST_CASE("DATA-4: an RPC request whose sender isn't known goes unanswered") {
+  auto a = make("rover");
+  std::atomic<int> called{0};
+  a.conn->rpc.handle("battery", [&](const Json&, const RpcContext&) {
+    ++called;
+    return Json(1);
+  });
+  // Claims to be from "admin", but the media server doesn't say who sent it.
+  a.core->receive(msg("dh.rpc", R"({"rpc":1,"kind":"req","id":"x1","method":"battery","from":"admin"})", std::nullopt));
+  std::this_thread::sleep_for(50ms);
+  CHECK(called == 0);
+  CHECK(a.transport->sentCopy().empty());
+}
+
+TEST_CASE("RPC envelopes with the wrong types are errors, not crashes") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  a.core->receive(msg("dh.rpc", R"({"rpc":"1","kind":"req","id":"x","method":"m"})", "rover"));  // ignored
+  b.transport->drop = true;  // answer by hand below
+  auto pending = a.conn->rpc.call("rover", "battery", nullptr, 2000);
+  auto sent = a.transport->sentCopy();
+  REQUIRE(sent.size() == 1);
+  auto id = Json::parse(sent[0].text)["id"].get<std::string>();
+  a.core->receive(msg("dh.rpc", R"({"rpc":1,"kind":"res","id":")" + id + R"(","ok":1,"payload":2})", "rover"));
+  CHECK(codeOf([&] { pending.get(); }) == "rpc_error");
+}
+
+TEST_CASE("a connection destroyed inside its own handler doesn't crash") {
+  auto side = make("rover");
+  std::weak_ptr<detail::Core> core = side.core;
+  side.core.reset();  // only the connection owns its core now
+  std::unique_ptr<Connection> conn = std::move(side.conn);
+  std::atomic<bool> done{false};
+  conn->data.on("bye", [&](const Message&) {
+    conn.reset();  // the core and its event thread go away under this handler
+    done = true;
+  });
+  if (auto c = core.lock()) c->receive(msg("bye", "x"));
+  CHECK(waitFor([&] { return done.load(); }));
+  CHECK(waitFor([&] { return core.expired(); }));
+}
+
 // ------------------------------------------------------------------ link
 
 TEST_CASE("LINK-1: disconnect() ends it for good with reason client") {

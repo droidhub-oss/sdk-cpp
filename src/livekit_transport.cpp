@@ -5,7 +5,10 @@
 
 #include <livekit/livekit.h>
 
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <thread>
 #include <map>
 #include <mutex>
 
@@ -317,10 +320,89 @@ class Fanout {
   std::vector<Entry> entries_;
 };
 
+/**
+ * Runs frame handlers on a thread of the SDK's own, never on the media
+ * engine's reader thread: the engine joins a reader when a track goes away,
+ * from its event thread, so a handler that waited on that thread (sending
+ * data, publishing) would deadlock it. Keeps the newest `capacity` frames and
+ * drops older ones a slow handler hasn't reached. Never joined: stop() only
+ * tells it to finish, so it's safe to call from any thread.
+ */
+template <typename Raw>
+class FrameWorker {
+ public:
+  explicit FrameWorker(std::size_t capacity) : s_(std::make_shared<Shared>()) { s_->capacity = capacity; }
+  ~FrameWorker() { stop(); }
+  FrameWorker(const FrameWorker&) = delete;
+  FrameWorker& operator=(const FrameWorker&) = delete;
+
+  void start(std::function<void(const Raw&)> deliver) {
+    std::lock_guard<std::mutex> lock(s_->mu);
+    if (s_->running || s_->stopped) return;
+    s_->running = true;
+    std::thread([s = s_, deliver = std::move(deliver)] {
+      std::unique_lock<std::mutex> lock(s->mu);
+      for (;;) {
+        s->cv.wait(lock, [&] { return s->stopped || !s->queue.empty(); });
+        if (s->stopped) return;
+        Raw raw = std::move(s->queue.front());
+        s->queue.pop_front();
+        lock.unlock();
+        deliver(raw);
+        lock.lock();
+      }
+    }).detach();
+  }
+
+  bool running() const {
+    std::lock_guard<std::mutex> lock(s_->mu);
+    return s_->running && !s_->stopped;
+  }
+
+  void push(Raw raw) {
+    {
+      std::lock_guard<std::mutex> lock(s_->mu);
+      if (!s_->running || s_->stopped) return;
+      while (s_->queue.size() >= s_->capacity) s_->queue.pop_front();
+      s_->queue.push_back(std::move(raw));
+    }
+    s_->cv.notify_one();
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(s_->mu);
+      s_->stopped = true;
+      s_->queue.clear();
+    }
+    s_->cv.notify_all();
+  }
+
+ private:
+  struct Shared {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Raw> queue;
+    std::size_t capacity = 1;
+    bool running = false;
+    bool stopped = false;
+  };
+  std::shared_ptr<Shared> s_;
+};
+
+/** A frame as the engine gave it, copied off its reader thread. */
+struct RawVideo {
+  int width = 0, height = 0;
+  livekit::VideoBufferType type = livekit::VideoBufferType::I420;
+  std::vector<std::uint8_t> data;
+  std::int64_t timestampUs = 0;
+};
+
 class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_this<LkRemoteVideo> {
  public:
   LkRemoteVideo(std::weak_ptr<livekit::Room> room, std::string from, std::string name, std::string trackName)
       : room_(std::move(room)), from_(std::move(from)), name_(std::move(name)), track_(std::move(trackName)) {}
+  ~LkRemoteVideo() override { worker_.stop(); }
 
   const std::string& from() const override { return from_; }
   const std::string& name() const override { return name_; }
@@ -333,37 +415,48 @@ class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_t
   void bind(livekit::Room& room) {
     std::weak_ptr<LkRemoteVideo> weak = shared_from_this();
     room.setOnVideoFrameCallback(from_, track_, [weak](const livekit::VideoFrame& frame, std::int64_t ts) {
-      if (auto self = weak.lock()) self->deliver(frame, ts);
+      auto self = weak.lock();
+      if (!self || !self->worker_.running()) return;  // nobody's listening: drop it here
+      RawVideo raw;
+      raw.width = frame.width();
+      raw.height = frame.height();
+      raw.type = frame.type();
+      raw.data.assign(frame.data(), frame.data() + frame.dataSize());
+      raw.timestampUs = ts;
+      self->worker_.push(std::move(raw));
     });
   }
 
   Off onFrame(std::function<void(const VideoFrame&)> handler, PixelFormat format) override {
-    const std::uint64_t id = fanout_.add(std::move(handler), format).first;
-    std::weak_ptr<LkRemoteVideo> weak = shared_from_this();
+    const std::uint64_t id = fanout_->add(std::move(handler), format).first;
+    worker_.start([fanout = fanout_](const RawVideo& raw) { deliver(*fanout, raw); });
+    std::weak_ptr<Fanout<VideoFrame, PixelFormat>> weak = fanout_;
     return [weak, id] {
-      if (auto self = weak.lock()) self->fanout_.remove(id);
+      if (auto fanout = weak.lock()) fanout->remove(id);
     };
   }
 
   void end() {
+    worker_.stop();
     if (auto room = room_.lock()) room->clearOnVideoFrameCallback(from_, track_);
   }
 
  private:
-  void deliver(const livekit::VideoFrame& frame, std::int64_t ts) {
+  static void deliver(Fanout<VideoFrame, PixelFormat>& fanout, const RawVideo& raw) {
     std::map<PixelFormat, VideoFrame> converted;
-    for (auto& entry : fanout_.snapshot()) {
+    for (auto& entry : fanout.snapshot()) {
       auto it = converted.find(entry.format);
       if (it == converted.end()) {
         VideoFrame out;
-        out.width = frame.width();
-        out.height = frame.height();
+        out.width = raw.width;
+        out.height = raw.height;
         out.format = entry.format;
-        out.timestampUs = ts;
+        out.timestampUs = raw.timestampUs;
         try {
-          if (frame.type() == bufferType(entry.format)) {
-            out.data.assign(frame.data(), frame.data() + frame.dataSize());
+          if (raw.type == bufferType(entry.format)) {
+            out.data = raw.data;
           } else {
+            livekit::VideoFrame frame(raw.width, raw.height, raw.type, raw.data);
             livekit::VideoFrame c = frame.convert(bufferType(entry.format));
             out.data.assign(c.data(), c.data() + c.dataSize());
           }
@@ -381,13 +474,15 @@ class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_t
 
   std::weak_ptr<livekit::Room> room_;
   std::string from_, name_, track_;
-  Fanout<VideoFrame, PixelFormat> fanout_;
+  std::shared_ptr<Fanout<VideoFrame, PixelFormat>> fanout_ = std::make_shared<Fanout<VideoFrame, PixelFormat>>();
+  FrameWorker<RawVideo> worker_{1};  // latency first: only the newest frame waits
 };
 
 class LkRemoteAudio final : public RemoteAudio, public std::enable_shared_from_this<LkRemoteAudio> {
  public:
   LkRemoteAudio(std::weak_ptr<livekit::Room> room, std::string from, std::string trackName)
       : room_(std::move(room)), from_(std::move(from)), track_(std::move(trackName)) {}
+  ~LkRemoteAudio() override { worker_.stop(); }
 
   const std::string& from() const override { return from_; }
 
@@ -395,41 +490,42 @@ class LkRemoteAudio final : public RemoteAudio, public std::enable_shared_from_t
   void bind(livekit::Room& room) {
     std::weak_ptr<LkRemoteAudio> weak = shared_from_this();
     room.setOnAudioFrameCallback(from_, track_, [weak](const livekit::AudioFrame& frame) {
-      if (auto self = weak.lock()) self->deliver(frame);
+      auto self = weak.lock();
+      if (!self || !self->worker_.running()) return;
+      AudioFrame out;
+      out.sampleRate = frame.sampleRate();
+      out.channels = frame.numChannels();
+      out.samples = frame.data();
+      self->worker_.push(std::move(out));
     });
   }
 
   Off onFrame(std::function<void(const AudioFrame&)> handler) override {
-    const std::uint64_t id = fanout_.add(std::move(handler), 0).first;
-    std::weak_ptr<LkRemoteAudio> weak = shared_from_this();
+    const std::uint64_t id = fanout_->add(std::move(handler), 0).first;
+    worker_.start([fanout = fanout_](const AudioFrame& frame) {
+      for (auto& entry : fanout->snapshot()) {
+        try {
+          entry.fn(frame);
+        } catch (...) {
+        }
+      }
+    });
+    std::weak_ptr<Fanout<AudioFrame, int>> weak = fanout_;
     return [weak, id] {
-      if (auto self = weak.lock()) self->fanout_.remove(id);
+      if (auto fanout = weak.lock()) fanout->remove(id);
     };
   }
 
   void end() {
+    worker_.stop();
     if (auto room = room_.lock()) room->clearOnAudioFrameCallback(from_, track_);
   }
 
  private:
-  void deliver(const livekit::AudioFrame& frame) {
-    auto handlers = fanout_.snapshot();
-    if (handlers.empty()) return;
-    AudioFrame out;
-    out.sampleRate = frame.sampleRate();
-    out.channels = frame.numChannels();
-    out.samples = frame.data();
-    for (auto& entry : handlers) {
-      try {
-        entry.fn(out);
-      } catch (...) {
-      }
-    }
-  }
-
   std::weak_ptr<livekit::Room> room_;
   std::string from_, track_;
-  Fanout<AudioFrame, int> fanout_;
+  std::shared_ptr<Fanout<AudioFrame, int>> fanout_ = std::make_shared<Fanout<AudioFrame, int>>();
+  FrameWorker<AudioFrame> worker_{50};  // up to half a second of 10 ms frames
 };
 
 // -------------------------------------------------------------- transport
