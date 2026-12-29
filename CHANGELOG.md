@@ -4,6 +4,9 @@ Every version of the library, newest first.
 
 ## [Unreleased]
 
+- Every API request sends `DroidHub-SDK: cpp/<version>`, so the API knows which SDK called.
+- A request that times out says so in its `network_error` message. A negative `timeoutSeconds` is refused with `invalid_request`; it used to mean no limit.
+
 ## [0.1.0] - 2026-12-29
 
 First version: the C++ twin of `@droidhub/sdk` 0.8.0 and the Python SDK.

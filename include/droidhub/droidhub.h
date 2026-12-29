@@ -34,7 +34,11 @@ struct ClientOptions {
   std::string baseUrl;
   /** Retries for rate-limited requests (after their Retry-After) and for reads that failed in transit. 0: none. */
   int maxRetries = 2;
-  /** Per-request timeout in seconds; 0 for none. */
+  /**
+   * How long one request may take, answer included, in seconds. One that takes
+   * longer fails with network_error (status 0), and only reads are retried.
+   * Default 60; 0 for no limit. A negative value is refused with invalid_request.
+   */
   double timeoutSeconds = 60;
 };
 

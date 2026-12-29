@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -115,6 +117,9 @@ Json Http::attempt(const std::string& method, const std::string& path, const std
   const std::string auth = "Authorization: Bearer " + key_;
   curl_slist* headers = curl_slist_append(nullptr, auth.c_str());
   headers = curl_slist_append(headers, "Accept: application/json");
+  // VER-2: the API sees which SDK and version called.
+  const std::string sdk = std::string("DroidHub-SDK: ") + SdkHeader;
+  headers = curl_slist_append(headers, sdk.c_str());
   std::string payload;
   if (body) {
     payload = body->dump();
@@ -135,7 +140,12 @@ Json Http::attempt(const std::string& method, const std::string& path, const std
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &res);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, onHeader);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &res);
-  if (timeoutSeconds_ > 0) curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutSeconds_ * 1000));
+  // ERR-6: one limit for the whole attempt, answer included. A request that
+  // took too long may have landed or not: it fails like no answer at all
+  // (network_error, status 0), and only reads repeat it.
+  // Past what a long holds (24.8 days with a 32-bit long) is no limit in practice.
+  if (timeoutSeconds_ > 0 && timeoutSeconds_ * 1000 < static_cast<double>(std::numeric_limits<long>::max()))
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, std::max(1L, static_cast<long>(timeoutSeconds_ * 1000)));
   if (body) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(payload.size()));
@@ -145,6 +155,11 @@ Json Http::attempt(const std::string& method, const std::string& path, const std
   }
 
   CURLcode code = curl_easy_perform(curl);
+  if (code == CURLE_OPERATION_TIMEDOUT) {
+    char limit[32];
+    std::snprintf(limit, sizeof limit, "%g", timeoutSeconds_);
+    throw Error("network_error", method + " " + path + " got no answer within " + limit + " s.");
+  }
   if (code != CURLE_OK) throw Error("network_error", method + " " + path + " failed: " + curl_easy_strerror(code));
   long status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
