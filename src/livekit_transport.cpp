@@ -5,6 +5,7 @@
 
 #include <livekit/livekit.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
@@ -207,6 +208,13 @@ class LkLocalVideo final : public LocalVideo {
   std::mutex mu_;
 };
 
+/**
+ * WebRTC drops a frame stamped with the same millisecond as the one before it, and after
+ * a gap the engine sends nothing until a keyframe. Encoders and networks often deliver
+ * frames together, so keep them this far apart.
+ */
+constexpr std::chrono::milliseconds EncodedFrameGap{2};
+
 class LkLocalEncodedVideo final : public LocalEncodedVideo {
  public:
   LkLocalEncodedVideo(std::weak_ptr<livekit::Room> room, std::shared_ptr<livekit::EncodedVideoSource> source,
@@ -223,7 +231,10 @@ class LkLocalEncodedVideo final : public LocalEncodedVideo {
     frame.data.assign(data, data + size);
     try {
       std::lock_guard<std::mutex> lock(mu_);  // not safe for concurrent captures
-      return source_->captureFrame(frame);
+      std::this_thread::sleep_until(lastPush_ + EncodedFrameGap);
+      const bool taken = source_->captureFrame(frame);
+      lastPush_ = std::chrono::steady_clock::now();
+      return taken;
     } catch (const std::exception& e) {
       rethrowAs("invalid_request", e);
     }
@@ -251,6 +262,7 @@ class LkLocalEncodedVideo final : public LocalEncodedVideo {
   std::shared_ptr<livekit::LocalVideoTrack> track_;
   std::string name_;
   std::mutex mu_;
+  std::chrono::steady_clock::time_point lastPush_{};
 };
 
 /** How much sound waits to be sent before pushFrame() holds the caller back. */

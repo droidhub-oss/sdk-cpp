@@ -115,8 +115,8 @@ void encodedVideo() {
     if (feedback.framerate) framerate = *feedback.framerate;
     const bool keyframe = n == 0 || feedback.keyframeRequested;
     if (!video->pushFrame(pattern.frame(n, keyframe), keyframe)) ++refused;
-    due += 33ms;
-    std::this_thread::sleep_until(due);
+    // Two at a time, the way encoders and networks deliver them: none may be lost.
+    if (n % 2) std::this_thread::sleep_until(due += 66ms);
   }
   std::this_thread::sleep_for(500ms);
 

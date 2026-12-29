@@ -39,7 +39,8 @@ class LocalEncodedVideo {
    * Send one complete access unit (for H.264, Annex B with start codes, and no
    * B-frames). Returns false when the media engine didn't take it. timestampUs
    * 0 means now. Viewers see nothing until a keyframe: send one first, and
-   * whenever feedback() asks.
+   * whenever feedback() asks. Frames pushed together go out 2 ms apart, so this
+   * may wait that long.
    */
   virtual bool pushFrame(const std::uint8_t* data, std::size_t size, bool keyframe, std::int64_t timestampUs = 0) = 0;
   bool pushFrame(const std::vector<std::uint8_t>& data, bool keyframe, std::int64_t timestampUs = 0) {

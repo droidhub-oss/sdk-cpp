@@ -8,7 +8,7 @@ Every version of the library, newest first.
 
 Fixes. Code written for 0.1.0 builds and runs unchanged.
 
-- `video.publishEncoded()` sends its frames. In 0.1.0 they were accepted and never left the device.
+- `video.publishEncoded()` sends its frames. In 0.1.0 they were accepted and never left the device. Frames pushed together go out 2 ms apart, because the media engine drops ones that share a millisecond.
 - Sound and video can be published at the same moment from two threads. The video could settle on the wrong codec, and encoded video then sent nothing.
 - `disconnect()` stops failsafes and runs `onDisconnected` at once. They used to wait for the media engine to finish leaving, which can take seconds on a Mac.
 - `audio.publish()`: frames of 20 ms or more, pushed faster than they play, wait for room as 10 ms ones do. They used to fail with `invalid_request` once a second of sound was queued.
