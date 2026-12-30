@@ -18,7 +18,7 @@ Fixes. Code written for 0.1.0 builds and runs unchanged.
 - Linking `DroidHub::droidhub` turns on C++17 for your target.
 - `publish_failed` and `send_failed` are in the list of error codes. The SDK already used them.
 - README and examples: an encoded-video example, what to capture in handlers, when to call `shutdown()`, and how a handler that blocks delays a failsafe.
-- A media test sends encoded video and sound through a real media server, in CI too.
+- A media test sends encoded video and sound through a real media server and counts the frames at each step, in CI too.
 
 ## [0.1.0] - 2026-12-29
 

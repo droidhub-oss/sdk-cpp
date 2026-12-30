@@ -117,6 +117,7 @@ def main():
     binary = os.environ.get("LIVEKIT_SERVER") or shutil.which("livekit-server")
     if not binary:
         sys.exit("livekit-server isn't on the PATH: https://github.com/livekit/livekit/releases")
+    print(subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip(), flush=True)
     port = free_port(socket.SOCK_STREAM)
     config = {
         "port": port,

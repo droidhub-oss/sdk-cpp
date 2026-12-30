@@ -18,6 +18,7 @@
 #include "droidhub/droidhub.h"
 #include "core.h"
 #include "media_plan.h"
+#include "media_probe.h"
 #include "transport.h"
 
 namespace droidhub::detail {
@@ -256,6 +257,8 @@ class LkLocalEncodedVideo final : public LocalEncodedVideo {
 
   void stop() override { unpublish(room_, track_ ? track_->sid() : ""); }
 
+  std::shared_ptr<livekit::Track> media() const { return track_; }
+
  private:
   std::weak_ptr<livekit::Room> room_;
   std::shared_ptr<livekit::EncodedVideoSource> source_;
@@ -398,10 +401,15 @@ class FrameWorker {
     {
       std::lock_guard<std::mutex> lock(s_->mu);
       if (!s_->running || s_->stopped) return;
-      while (s_->queue.size() >= s_->capacity) s_->queue.pop_front();
+      for (; s_->queue.size() >= s_->capacity; ++s_->replaced) s_->queue.pop_front();
       s_->queue.push_back(std::move(raw));
     }
     s_->cv.notify_one();
+  }
+
+  std::uint64_t replaced() const {
+    std::lock_guard<std::mutex> lock(s_->mu);
+    return s_->replaced;
   }
 
   void stop() {
@@ -419,6 +427,7 @@ class FrameWorker {
     std::condition_variable cv;
     std::deque<Raw> queue;
     std::size_t capacity = 1;
+    std::uint64_t replaced = 0;
     bool running = false;
     bool stopped = false;
   };
@@ -435,8 +444,10 @@ struct RawVideo {
 
 class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_this<LkRemoteVideo> {
  public:
-  LkRemoteVideo(std::weak_ptr<livekit::Room> room, std::string from, std::string name, std::string trackName)
-      : room_(std::move(room)), from_(std::move(from)), name_(std::move(name)), track_(std::move(trackName)) {}
+  LkRemoteVideo(std::weak_ptr<livekit::Room> room, std::string from, std::string name, std::string trackName,
+                std::weak_ptr<livekit::Track> media)
+      : room_(std::move(room)), from_(std::move(from)), name_(std::move(name)), track_(std::move(trackName)),
+        media_(std::move(media)) {}
   ~LkRemoteVideo() override { worker_.stop(); }
 
   const std::string& from() const override { return from_; }
@@ -452,6 +463,7 @@ class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_t
     room.setOnVideoFrameCallback(from_, track_, [weak](const livekit::VideoFrame& frame, std::int64_t ts) {
       auto self = weak.lock();
       if (!self || !self->worker_.running()) return;  // nobody's listening: drop it here
+      ++self->given_;
       RawVideo raw;
       raw.width = frame.width();
       raw.height = frame.height();
@@ -470,6 +482,9 @@ class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_t
       if (auto fanout = weak.lock()) fanout->remove(id);
     };
   }
+
+  std::shared_ptr<livekit::Track> media() const { return media_.lock(); }
+  Handoff counts() const { return {given_, worker_.replaced()}; }
 
   void end() {
     worker_.stop();
@@ -510,6 +525,8 @@ class LkRemoteVideo final : public RemoteVideo, public std::enable_shared_from_t
   std::weak_ptr<livekit::Room> room_;
   std::string from_, name_, track_;
   std::shared_ptr<Fanout<VideoFrame, PixelFormat>> fanout_ = std::make_shared<Fanout<VideoFrame, PixelFormat>>();
+  std::weak_ptr<livekit::Track> media_;
+  std::atomic<std::uint64_t> given_{0};
   FrameWorker<RawVideo> worker_{1};  // latency first: only the newest frame waits
 };
 
@@ -791,7 +808,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
     const Participant owner = toParticipant(*e.participant);
     if (e.track->kind() == livekit::TrackKind::KIND_VIDEO) {
       std::string name = owner.video.value_or(e.publication->name().empty() ? "main" : e.publication->name());
-      auto video = std::make_shared<LkRemoteVideo>(room_, owner.identity, name, e.publication->name());
+      auto video = std::make_shared<LkRemoteVideo>(room_, owner.identity, name, e.publication->name(), e.track);
       {
         std::lock_guard<std::mutex> lock(mu_);
         if (videos_.count(sid)) return;
@@ -898,6 +915,21 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
 };
 
 }  // namespace
+
+std::shared_ptr<livekit::Track> engineTrack(LocalEncodedVideo& video) {
+  auto* own = dynamic_cast<LkLocalEncodedVideo*>(&video);
+  return own ? own->media() : nullptr;
+}
+
+std::shared_ptr<livekit::Track> engineTrack(RemoteVideo& video) {
+  auto* own = dynamic_cast<LkRemoteVideo*>(&video);
+  return own ? own->media() : nullptr;
+}
+
+Handoff handoff(RemoteVideo& video) {
+  auto* own = dynamic_cast<LkRemoteVideo*>(&video);
+  return own ? own->counts() : Handoff{};
+}
 
 void shutdownLiveKit() {
   if (initialized.exchange(false)) livekit::shutdown();

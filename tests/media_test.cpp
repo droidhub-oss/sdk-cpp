@@ -1,12 +1,14 @@
 // Media through a real media server: tests/media.py starts one and runs this.
-// It uses only the public API. A camera sends H.264 made by h264_pattern.h,
-// two viewers count the frames that arrive (one joins late), then video and
-// sound are published at the same moment, and sound is pushed faster than it
-// plays.
+// A camera sends H.264 made by h264_pattern.h, two viewers count the frames
+// that arrive (one joins late), then video and sound are published at the same
+// moment, and sound is pushed faster than it plays. It connects with the public
+// API; media_probe.h adds the media engine's own counts.
 //
 //   DROIDHUB_BASE_URL=http://127.0.0.1:… droidhub_media_test
 
 #include <droidhub/droidhub.h>
+#include <livekit/stats.h>
+#include <livekit/track.h>
 
 #include <array>
 #include <atomic>
@@ -17,9 +19,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include "h264_pattern.h"
+#include "media_probe.h"
 
 using namespace droidhub;
 using namespace std::chrono_literals;
@@ -43,10 +47,15 @@ struct Seen {
   std::mutex mu;
   std::vector<std::uint32_t> numbers;
   bool rightSize = true;
+  std::shared_ptr<RemoteVideo> video;
 
   void watch(Connection& conn) {
-    conn.video.onStream([this](std::shared_ptr<RemoteVideo> video) {
-      video->onFrame(
+    conn.video.onStream([this](std::shared_ptr<RemoteVideo> stream) {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        video = stream;
+      }
+      stream->onFrame(
           [this](const VideoFrame& frame) {
             std::lock_guard<std::mutex> lock(mu);
             if (frame.width != h264::Width || frame.height != h264::Height) {
@@ -66,26 +75,76 @@ std::unique_ptr<Connection> join(const std::string& identity) {
   return DroidHub("dh_sk_" + identity, options).connect();
 }
 
-/** From its first frame to the last one pushed, a viewer gets them all, in order. */
-void checkFrames(Seen& seen, const std::string& who, std::uint32_t joinedAt, std::uint32_t pushed) {
+/** The media engine's statistics for a track. */
+std::vector<livekit::RtcStats> statistics(const std::shared_ptr<livekit::Track>& track) {
+  if (!track) return {};
+  try {
+    auto answer = track->getStats();
+    if (answer.wait_for(5s) == std::future_status::ready) return answer.get();
+  } catch (const std::exception&) {
+  }
+  return {};
+}
+
+std::string sentBy(LocalEncodedVideo& video) {
+  for (const auto& entry : statistics(detail::engineTrack(video)))
+    if (auto* out = std::get_if<livekit::RtcOutboundRtpStats>(&entry.stats))
+      return "encoder took " + std::to_string(out->outbound.frames_encoded) + ", sent " +
+             std::to_string(out->outbound.frames_sent);
+  return "no statistics from the camera";
+}
+
+/**
+ * Follows the frames from the camera to a viewer's handler, so a failure says who
+ * lost them. The SDK answers for every frame reaching the viewer, and for what it
+ * does with the ones the media engine gives it. In between, the engine decodes
+ * them, and when two are due at once it shows only the newer.
+ */
+void checkFrames(Seen& seen, const std::string& who, std::uint32_t joinedAt, std::uint32_t pushed,
+                 const std::string& sent) {
+  std::shared_ptr<RemoteVideo> video;
+  {
+    std::lock_guard<std::mutex> lock(seen.mu);
+    video = seen.video;
+  }
+  std::uint64_t received = 0, decoded = 0;
+  std::int64_t lost = 0;
+  detail::Handoff handoff;
+  if (video) {
+    handoff = detail::handoff(*video);
+    for (const auto& entry : statistics(detail::engineTrack(*video)))
+      if (auto* in = std::get_if<livekit::RtcInboundRtpStats>(&entry.stats)) {
+        received = in->inbound.frames_received;
+        decoded = in->inbound.frames_decoded;
+        lost = in->received.packets_lost;
+      }
+  }
   std::lock_guard<std::mutex> lock(seen.mu);
-  if (seen.numbers.empty()) {
-    check(false, who + " gets the encoded video", "no frame of " + std::to_string(pushed) + " arrived");
+  const std::vector<std::uint32_t>& numbers = seen.numbers;
+  std::cout << "COUNT " << who << ": pushed " << pushed << ", " << sent << "; received " << received << " (" << lost
+            << " packets lost), decoded " << decoded << ", given to the SDK " << handoff.given << ", replaced by a newer one "
+            << handoff.replaced << ", handled " << numbers.size() << std::endl;
+  if (numbers.empty()) {
+    check(false, who + " gets the encoded video", "nothing of " + std::to_string(pushed) + " frames");
     return;
   }
-  const std::uint32_t first = seen.numbers.front(), last = seen.numbers.back();
+  const std::uint32_t first = numbers.front(), last = numbers.back();
   bool ordered = true;
-  for (std::size_t i = 1; i < seen.numbers.size(); ++i) ordered = ordered && seen.numbers[i] > seen.numbers[i - 1];
-  const std::string detail = std::to_string(seen.numbers.size()) + " frames, " + std::to_string(first) + " to " +
-                             std::to_string(last) + " of " + std::to_string(pushed) + ", joined at " +
-                             std::to_string(joinedAt);
+  for (std::size_t i = 1; i < numbers.size(); ++i) ordered = ordered && numbers[i] > numbers[i - 1];
+  const auto of = [](std::uint64_t part, std::uint64_t all) { return std::to_string(part) + " of " + std::to_string(all); };
+
   // Three seconds is far longer than a keyframe takes to be asked for and sent.
-  check(first < joinedAt + 90, who + " gets a picture soon after joining", detail);
-  check(ordered && seen.rightSize && last < pushed, who + " decodes every frame it gets, in order", detail);
-  // On a busy machine a few go missing: a viewer keeps only the newest frame, and
-  // after a gap the engine waits for the next keyframe.
-  const std::size_t expected = pushed - first;
-  check(seen.numbers.size() * 10 >= expected * 9, who + " gets the frames that follow", detail);
+  check(first < joinedAt + 90, who + " gets a picture soon after joining",
+        "joined at " + std::to_string(joinedAt) + ", first frame " + std::to_string(first));
+  check(ordered && seen.rightSize && last < pushed, who + " gets the right frames, in order",
+        std::to_string(first) + " to " + std::to_string(last));
+  check(received >= pushed - first, who + " receives every frame from then on", of(received, pushed - first));
+  check(numbers.size() + handoff.replaced == handoff.given, who + "'s handler gets each frame, or a newer one",
+        of(numbers.size(), handoff.given) + ", " + std::to_string(handoff.replaced) + " replaced");
+  // Not the SDK's doing, so apart from the rest.
+  check(decoded * 10 >= received * 9, who + "'s media engine decodes what it receives", of(decoded, received));
+  check(handoff.given * 2 >= decoded, who + "'s media engine shows each pair, or the newer of the two",
+        of(handoff.given, decoded));
 }
 
 void encodedVideo() {
@@ -125,8 +184,9 @@ void encodedVideo() {
         std::to_string(askedEarly) + " and " + std::to_string(askedLate) + " times");
   check(bitrate > 0 && framerate > 0, "feedback() gives a bitrate and a framerate",
         std::to_string(bitrate) + " bps, " + std::to_string(framerate) + " fps");
-  checkFrames(early, "a viewer", 0, Frames);
-  checkFrames(late, "a late viewer", LateAt, Frames);
+  const std::string sent = sentBy(*video);
+  checkFrames(early, "a viewer", 0, Frames, sent);
+  checkFrames(late, "a late viewer", LateAt, Frames, sent);
 }
 
 /** Sound and encoded video published at the same moment: the video must keep its codec. */

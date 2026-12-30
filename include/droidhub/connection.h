@@ -81,7 +81,9 @@ class RemoteVideo {
   virtual const std::string& name() const = 0;
   /**
    * Each frame as it arrives, converted to `format` (RGBA by default). Runs on
-   * a media thread, one frame at a time: copy what you need and return.
+   * a media thread, one frame at a time: copy what you need and return. You get
+   * the newest frame: older ones are skipped while a handler is busy, and when
+   * several come at once.
    */
   virtual Off onFrame(std::function<void(const VideoFrame&)> handler, PixelFormat format = PixelFormat::Rgba) = 0;
 };

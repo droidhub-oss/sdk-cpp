@@ -127,7 +127,7 @@ device that moves, wait for it on a thread of your own.
 | `conn->rpc.handle(method, handler)` | Answer a method. Return JSON; throw `droidhub::Error` to fail with its code. |
 | `conn->video.publish({w, h}, options)` | Publish raw frames. Options override the room's settings: `resolution`, `framerate`, `maxBitrateKbps`, `codec`, `simulcast`, `priority`. |
 | `conn->video.publishEncoded({Codec::H264, w, h})` | Publish your encoder's output as is (a Pi's or Jetson's hardware H.264). See below. |
-| `conn->video.onStream(handler)` | Someone's video arrived; `video->onFrame(handler, PixelFormat::Rgba)` for its frames. |
+| `conn->video.onStream(handler)` | Someone's video arrived; `video->onFrame(handler, PixelFormat::Rgba)` for its frames. Only the newest is kept when a handler is busy or several come at once. |
 | `conn->audio.publish({48000, 1})` | Publish 16-bit PCM; `pushFrame()` 10 ms at a time, `mute()`, `unmute()`. About a second of sound can wait; past that, `pushFrame()` blocks until there's room. |
 | `conn->audio.onStream(handler)` | Someone's sound arrived; `onFrame()` for its PCM. |
 | `conn->failsafe({topics, timeoutMs})` | See below. |
@@ -213,8 +213,8 @@ cmake -B build && cmake --build build -j && ./build/droidhub_tests
 ```
 
 The unit tests run everything but the media engine, against a fake. The media
-test sends encoded video and sound through a real media server and counts what
-arrives. It needs [`livekit-server`](https://github.com/livekit/livekit/releases)
+test sends encoded video and sound through a real media server and counts the
+frames at each step, from the camera to the viewer's handler. It needs [`livekit-server`](https://github.com/livekit/livekit/releases)
 and Python 3, and no DroidHub account:
 
 ```sh

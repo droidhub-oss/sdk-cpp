@@ -112,7 +112,8 @@ if(DROIDHUB_BUILD_TESTS)
   target_link_libraries(droidhub_e2e_device PRIVATE DroidHub::droidhub)
   # Encoded video and sound through a local media server (tests/media.py).
   add_executable(droidhub_media_test tests/media_test.cpp)
-  target_link_libraries(droidhub_media_test PRIVATE DroidHub::droidhub)
+  target_include_directories(droidhub_media_test PRIVATE src)  # media_probe.h
+  target_link_libraries(droidhub_media_test PRIVATE DroidHub::droidhub LiveKit::livekit)
 endif()
 
 # ------------------------------------------------------------------- install
