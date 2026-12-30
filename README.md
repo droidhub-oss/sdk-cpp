@@ -172,6 +172,12 @@ while (conn->state() != droidhub::ConnectionState::Disconnected) {
 }
 ```
 
+Frames pushed together go out about 6 ms apart, because the media engine drops
+ones that come too close: `pushFrame()` waits that long, and takes at most about
+150 frames a second. On an overloaded machine a frame can still be dropped after
+`pushFrame()` returned true. Viewers' picture then holds still, and `feedback()`
+asks for a keyframe: send one and it carries on.
+
 ### On a Mac
 
 - With a VPN or a network filter running, leaving a room can take several

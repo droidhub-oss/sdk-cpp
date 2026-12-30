@@ -5,6 +5,7 @@
 
 #include <livekit/livekit.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -210,11 +211,13 @@ class LkLocalVideo final : public LocalVideo {
 };
 
 /**
- * WebRTC drops a frame stamped with the same millisecond as the one before it, and after
- * a gap the engine sends nothing until a keyframe. Encoders and networks often deliver
- * frames together, so keep them this far apart.
+ * WebRTC drops a frame stamped with the same millisecond as the one before it, and one
+ * its encoder thread hasn't picked up when the next arrives. After either, the engine
+ * sends nothing until a keyframe. Encoders and networks often deliver frames together,
+ * so keep them this far apart. LiveKit doesn't say when a frame was picked up, so on an
+ * overloaded machine this makes a drop rare, not impossible.
  */
-constexpr std::chrono::milliseconds EncodedFrameGap{2};
+constexpr std::chrono::milliseconds EncodedFrameGap{5};
 
 class LkLocalEncodedVideo final : public LocalEncodedVideo {
  public:
@@ -232,7 +235,11 @@ class LkLocalEncodedVideo final : public LocalEncodedVideo {
     frame.data.assign(data, data + size);
     try {
       std::lock_guard<std::mutex> lock(mu_);  // not safe for concurrent captures
-      std::this_thread::sleep_until(lastPush_ + EncodedFrameGap);
+      // In short sleeps: when the whole process is held up (a container out of CPU time),
+      // one long sleep would be over before the encoder thread had its turn.
+      constexpr std::chrono::nanoseconds nap = std::chrono::milliseconds(1);
+      std::chrono::nanoseconds left = lastPush_ + EncodedFrameGap - std::chrono::steady_clock::now();
+      for (; left.count() > 0; left -= nap) std::this_thread::sleep_for(std::min(left, nap));
       const bool taken = source_->captureFrame(frame);
       lastPush_ = std::chrono::steady_clock::now();
       return taken;
