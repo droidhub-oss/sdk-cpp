@@ -1,4 +1,3 @@
-#include "droidhub/error.h"
 #include "droidhub/types.h"
 
 namespace droidhub {
@@ -39,8 +38,8 @@ const char* toString(FailsafeReason reason) {
       return "timeout";
     case FailsafeReason::SenderLeft:
       return "sender_left";
-    case FailsafeReason::Estop:
-      return "estop";
+    case FailsafeReason::Paused:
+      return "paused";
     case FailsafeReason::Reconnecting:
       return "reconnecting";
     case FailsafeReason::Disconnected:

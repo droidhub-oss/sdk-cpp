@@ -8,6 +8,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "droidhub/error.h"
+
 namespace droidhub {
 
 using Json = nlohmann::json;
@@ -37,17 +39,24 @@ struct Participant {
   std::optional<std::string> video;
 };
 
-/** The room's e-stop while it's latched. */
-struct Estop {
-  /** When it was pressed (ISO 8601). */
+/** The room's pause: nobody can send data until it's resumed. */
+struct PauseState {
+  /** When it was paused (ISO 8601). */
   std::string at;
   std::optional<std::string> reason;
+};
+
+/** A message you sent that wasn't carried. */
+struct Refusal {
+  std::string topic;
+  /** Why: room_paused, insufficient_capability, rate_limited and so on. */
+  Error error;
 };
 
 /** A data message. */
 struct Message {
   std::string topic;
-  /** Who sent it, as the media server says; empty when a server sent it or it isn't known yet. */
+  /** Who sent it, as the platform says; empty when a server sent it. */
   std::optional<std::string> from;
   std::vector<std::uint8_t> bytes;
 
@@ -60,7 +69,11 @@ struct Message {
 struct SendOptions {
   /** Only these identities receive it. Unset: everyone else in the room. */
   std::optional<std::vector<std::string>> to;
-  /** Reliable messages arrive in order and are retried; lossy ones are faster and may drop. */
+  /**
+   * Every message arrives, in order. Turn it off for what the next message
+   * replaces (a stream of positions): while a link is slow, only the newest
+   * on each topic is kept.
+   */
   bool reliable = true;
 };
 
@@ -75,8 +88,13 @@ struct ConnectOptions {
   std::optional<std::string> name;
 };
 
-/** What it takes to join a room: the transport to use and its credentials. */
+/** What it takes to join a room: where to connect, and the credentials. */
 struct Grant {
+  /** What carries data, who's there and permissions: "websocket". Empty when the server has no data service. */
+  std::string dataKind;
+  std::string dataUrl;
+  std::string dataToken;
+  /** What carries video and audio. Empty for a connection with neither. */
   std::string transportKind;
   std::string transportUrl;
   std::string transportToken;
@@ -112,7 +130,7 @@ using RpcHandler = std::function<Json(const Json& payload, const RpcContext& con
 // ------------------------------------------------------------ failsafe
 
 enum class FailsafeState { Idle, Active, Stopped };
-enum class FailsafeReason { Timeout, SenderLeft, Estop, Reconnecting, Disconnected };
+enum class FailsafeReason { Timeout, SenderLeft, Paused, Reconnecting, Disconnected };
 const char* toString(FailsafeState state);
 const char* toString(FailsafeReason reason);
 

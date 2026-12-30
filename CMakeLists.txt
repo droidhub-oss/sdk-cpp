@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DroidHub VERSION 0.1.1 LANGUAGES CXX)
+project(DroidHub VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,7 +33,7 @@ if(NOT nlohmann_json_FOUND)
   FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
-find_package(CURL REQUIRED)
+find_package(CURL 7.68 REQUIRED)
 
 find_package(LiveKit CONFIG QUIET)
 if(NOT LiveKit_FOUND)
@@ -53,15 +53,19 @@ endif()
 
 # --------------------------------------------------------------------- library
 
-# Everything but the transport: no LiveKit, so the unit tests build without it.
+# Everything but video and audio: no LiveKit, so the unit tests build without it.
 set(DROIDHUB_BASE_SOURCES
   src/client.cpp
   src/connection.cpp
   src/core.cpp
+  src/encoding.cpp
   src/failsafe.cpp
   src/http.cpp
+  src/link.cpp
   src/media_plan.cpp
-  src/types.cpp)
+  src/room.cpp
+  src/types.cpp
+  src/websocket.cpp)
 
 add_library(droidhub ${DROIDHUB_BASE_SOURCES} src/livekit_transport.cpp)
 add_library(DroidHub::droidhub ALIAS droidhub)
@@ -103,7 +107,7 @@ if(DROIDHUB_BUILD_TESTS)
     URL https://github.com/doctest/doctest/archive/refs/tags/v2.4.12.tar.gz
     SOURCE_SUBDIR do-not-build)
   FetchContent_MakeAvailable(doctest)
-  add_executable(droidhub_tests tests/test_main.cpp ${DROIDHUB_BASE_SOURCES})
+  add_executable(droidhub_tests tests/test_main.cpp tests/link_test.cpp ${DROIDHUB_BASE_SOURCES})
   target_include_directories(droidhub_tests PRIVATE include src tests ${doctest_SOURCE_DIR})
   target_link_libraries(droidhub_tests PRIVATE nlohmann_json::nlohmann_json CURL::libcurl Threads::Threads)
   add_test(NAME droidhub_tests COMMAND droidhub_tests)

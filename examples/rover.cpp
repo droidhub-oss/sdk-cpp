@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     std::cout << "joined " << conn->roomId() << " as " << conn->identity() << std::endl;
 
     // Stop the motors when commands stop: silence for 500 ms, the pilot
-    // leaving, the e-stop, or the link dropping.
+    // leaving, the room being paused, or the link dropping.
     droidhub::FailsafeOptions safety;
     safety.topics = std::vector<std::string>{"drive"};
     safety.timeoutMs = 500;
@@ -66,8 +66,8 @@ int main(int argc, char** argv) {
       return droidhub::Json{{"volts", 11.7}};
     });
 
-    conn->onEstop([](const std::optional<droidhub::Estop>& e) {
-      std::cout << (e ? "e-stop: " + e->reason.value_or("no reason") : std::string("e-stop cleared")) << std::endl;
+    conn->onPaused([](const std::optional<droidhub::PauseState>& p) {
+      std::cout << (p ? "paused: " + p->reason.value_or("no reason") : std::string("resumed")) << std::endl;
     });
     conn->onDisconnected([](const std::string& reason) {
       std::cout << "disconnected: " << reason << std::endl;
@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     lossy.reliable = false;
     while (running) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
-      if (conn->state() != droidhub::ConnectionState::Connected || conn->estop()) continue;
+      if (conn->state() != droidhub::ConnectionState::Connected || conn->paused()) continue;
       try {
         conn->data.sendJson("telemetry", {{"volts", 11.7}, {"moving", failsafe.active()}}, lossy);
       } catch (const droidhub::Error& e) {

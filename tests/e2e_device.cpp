@@ -89,9 +89,12 @@ int main() {
     });
     conn->rpc.handle("fail", [](const Json&, const RpcContext&) -> Json { throw Error("busy", "Calibrating."); });
 
-    conn->onEstop([](const std::optional<Estop>& e) {
-      say(e ? "estop " + e->reason.value_or("-") : std::string("estop cleared"));
+    conn->onPaused([](const std::optional<PauseState>& p) {
+      say(p ? "paused " + p->reason.value_or("-") : std::string("resumed"));
     });
+    conn->onRefused([](const Refusal& r) { say("refused " + r.topic + " " + r.error.code()); });
+    conn->onReconnecting([] { say("reconnecting"); });
+    conn->onReconnected([] { say("reconnected"); });
     conn->onCapabilities([](const std::vector<std::string>& can) { say("can " + join(can)); });
     conn->onParticipantJoined([](const Participant& p) { say("joined-peer " + p.identity); });
     conn->onParticipantLeft([](const Participant& p) { say("left " + p.identity); });

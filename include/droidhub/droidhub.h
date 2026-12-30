@@ -13,7 +13,7 @@
 #include "droidhub/error.h"
 #include "droidhub/types.h"
 
-#define DROIDHUB_VERSION "0.1.1"
+#define DROIDHUB_VERSION "0.2.0"
 
 namespace droidhub {
 
@@ -58,9 +58,13 @@ class Room {
    * connects as its own identity. Blocks until joined; throws Error on failure.
    */
   std::unique_ptr<Connection> connect(const ConnectOptions& options = {}) const;
-  /** Latch the room's e-stop: nobody can send data until it's cleared. Needs an API key with rooms:write. */
-  Estop estop(const std::optional<std::string>& reason = std::nullopt) const;
-  void clearEstop() const;
+  /**
+   * Pause the room: nobody can send data until it's resumed, and failsafes
+   * stop. In force everywhere once this returns. Needs an API key with
+   * rooms:write.
+   */
+  PauseState pause(const std::optional<std::string>& reason = std::nullopt) const;
+  void resume() const;
 
  private:
   friend class DroidHub;

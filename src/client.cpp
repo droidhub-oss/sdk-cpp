@@ -21,8 +21,13 @@ Grant grantFrom(const Json& doc) {
     return obj.is_object() && obj.contains(name) && obj[name].is_string() ? obj[name].get<std::string>()
                                                                            : std::string();
   };
+  // Either can be null: no data service, or a connection with no media.
   Grant g;
-  const Json transport = doc.value("transport", Json::object());
+  const Json data = doc.value("data", Json(nullptr));
+  g.dataKind = str(data, "kind");
+  g.dataUrl = str(data, "url");
+  g.dataToken = str(data, "token");
+  const Json transport = doc.value("transport", Json(nullptr));
   g.transportKind = str(transport, "kind");
   g.transportUrl = str(transport, "url");
   g.transportToken = str(transport, "token");
@@ -93,22 +98,18 @@ Grant Room::grant(const ConnectOptions& options) const {
 }
 
 std::unique_ptr<Connection> Room::connect(const ConnectOptions& options) const {
-  Grant granted = grant(options);
-  if (granted.transportKind != "livekit")
-    throw Error("unsupported_transport", "This version of the DroidHub C++ SDK can't connect over \"" +
-                                             granted.transportKind + "\". Update it.");
-  return detail::connectLiveKit(granted);
+  return detail::joinRoom(grant(options));
 }
 
-Estop Room::estop(const std::optional<std::string>& reason) const {
+PauseState Room::pause(const std::optional<std::string>& reason) const {
   std::optional<Json> body;
   if (reason) body = Json{{"reason", *reason}};
-  Json state = http_->request("POST", path() + "/estop", body).at("estop");
-  Estop e{state.value("at", std::string()), std::nullopt};
-  if (state.contains("reason") && state["reason"].is_string()) e.reason = state["reason"].get<std::string>();
-  return e;
+  Json state = http_->request("POST", path() + "/pause", body).at("paused");
+  PauseState p{state.value("at", std::string()), std::nullopt};
+  if (state.contains("reason") && state["reason"].is_string()) p.reason = state["reason"].get<std::string>();
+  return p;
 }
 
-void Room::clearEstop() const { http_->request("DELETE", path() + "/estop"); }
+void Room::resume() const { http_->request("DELETE", path() + "/pause"); }
 
 }  // namespace droidhub

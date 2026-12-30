@@ -14,13 +14,15 @@ namespace droidhub {
  * The API (status is its HTTP status): unauthorized 401, insufficient_scope 403,
  * insufficient_capability 403, wrong_room 403, identity_fixed 403,
  * identity_not_allowed 403, invalid_request 400, not_found 404, payload_too_large
- * 413, rate_limited 429, estopped 409, room_full 409, too_many_connections 409,
- * usage_limit_reached 402, spend_cap_reached 402, safety_unavailable 503,
+ * 413, rate_limited 429, room_paused 409, room_full 409, too_many_connections 409,
+ * usage_limit_reached 402, spend_cap_reached 402, sdk_outdated 426, unavailable
+ * 503, pause_unconfirmed 503 (the pause may not be in force yet: ask again),
  * internal_error 500 (quote requestId() when you report it), and more.
  *
  * The SDK (status 0 unless noted): invalid_key, network_error, http_error,
- * unsupported_transport, connect_failed, not_connected, publish_failed,
- * send_failed, rpc_timeout, rpc_unknown_method, rpc_error.
+ * unsupported_transport, connect_failed, not_connected, room_paused 409,
+ * insufficient_capability 403, payload_too_large 413, media_fixed 409,
+ * publish_failed, rpc_timeout, rpc_unknown_method, rpc_error.
  */
 class Error : public std::runtime_error {
  public:

@@ -16,7 +16,7 @@ class Core;
 
 /**
  * The failsafe's logic. Everything that changes its state runs on the
- * connection's event thread (start, input, the e-stop, the link, its timer),
+ * connection's event thread (start, input, the pause, the link, its timer),
  * so the order is the order things happened; close(), onStop() and the
  * getters work from any thread. The connection keeps it alive until it ends,
  * so dropping the app's handle doesn't turn it off.

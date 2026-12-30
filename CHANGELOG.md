@@ -2,7 +2,25 @@
 
 Every version of the library, newest first.
 
-## [Unreleased]
+## [0.2.0] - Unreleased
+
+Messages have their own connection now, a WebSocket to DroidHub's data service, instead of WebRTC's data channel. WebRTC carries video and audio, nothing else. **Versions before this one can't send data once the server moves**: they are refused with `sdk_outdated`. This version needs the server's data service.
+
+- A connection with only `data.publish` never starts WebRTC.
+- A dropped connection comes back by itself, as the same identity, for up to a minute. Sending while it's down fails with `not_connected`.
+- Lossy messages (`reliable = false`) on a slow link: only the newest per topic is kept, so commands don't pile up behind old ones.
+- `m.from` is always known, a newcomer's first message included.
+- Messages that arrive before you've added your handlers wait for them, in order with who joined and left.
+- `onRefused`: a message you sent wasn't carried, and why.
+- An RPC answer over 15 KiB fails the call with `payload_too_large`. It used to run into the caller's timeout.
+- An empty `can` is a connection that only watches who's there.
+
+Changes to make in your code:
+
+- The room's e-stop is now its pause. `room.estop()` and `clearEstop()` are `pause()` and `resume()`, `conn->estop()` is `paused()`, `onEstop` is `onPaused`, `Estop` is `PauseState`, `FailsafeReason::Estop` is `FailsafeReason::Paused` (`"paused"`), and the error code `estopped` is `room_paused`.
+- Publishing on a connection that joined with no media capabilities fails with `media_fixed`: connect again with them.
+- `send_failed` is gone: sending fails with `not_connected`.
+- Building needs libcurl 7.68 or later.
 
 ## [0.1.1] - 2026-12-30
 

@@ -6,17 +6,11 @@
 #include <random>
 
 #include "failsafe_impl.h"
-#include "transport.h"
+#include "media.h"
 
 namespace droidhub::detail {
 
 namespace {
-
-Json parseObject(const std::string& text) {
-  if (text.empty()) return nullptr;
-  Json doc = Json::parse(text, nullptr, false);
-  return doc.is_object() ? doc : Json(nullptr);
-}
 
 std::string randomId() {
   static thread_local std::mt19937_64 rng{std::random_device{}() ^
@@ -36,65 +30,32 @@ std::string ms(double value) {
   return s;
 }
 
-bool sameEstop(const std::optional<Estop>& a, const std::optional<Estop>& b) {
+bool same(const std::optional<PauseState>& a, const std::optional<PauseState>& b) {
   if (a.has_value() != b.has_value()) return false;
   return !a || (a->at == b->at && a->reason == b->reason);
+}
+
+bool same(const Participant& a, const Participant& b) {
+  return a.identity == b.identity && a.name == b.name && a.can == b.can && a.video == b.video;
+}
+
+bool contains(const std::vector<std::string>& list, const std::string& one) {
+  return std::find(list.begin(), list.end(), one) != list.end();
 }
 
 }  // namespace
 
 bool isReservedTopic(const std::string& topic) { return topic.rfind(ReservedTopicPrefix, 0) == 0; }
 
-std::optional<std::vector<std::string>> grantedCan(const std::string& metadata) {
-  Json doc = parseObject(metadata);
-  if (!doc.is_object()) return std::nullopt;
-  auto it = doc.find("can");
-  if (it == doc.end() || !it->is_array()) return std::nullopt;
-  std::vector<std::string> can;
-  for (auto& c : *it)
-    if (c.is_string()) can.push_back(c.get<std::string>());
-  return can;
-}
-
-Participant participantFrom(const std::string& identity, const std::string& name, const std::string& metadata) {
-  Participant p;
-  p.identity = identity;
-  if (!name.empty()) p.name = name;
-  p.can = grantedCan(metadata).value_or(std::vector<std::string>{});
-  Json doc = parseObject(metadata);
-  if (doc.is_object() && doc.contains("camera") && doc["camera"].is_string()) p.video = doc["camera"].get<std::string>();
-  return p;
-}
-
-std::optional<Estop> estopFrom(const std::string& roomMetadata) {
-  Json doc = parseObject(roomMetadata);
-  if (!doc.is_object()) return std::nullopt;
-  auto state = doc.find("droidhub");
-  if (state == doc.end() || !state->is_object()) return std::nullopt;
-  auto v = state->find("v");
-  if (v != state->end() && !(v->is_number_integer() && v->get<long long>() == RoomStateVersion)) {
-    // A room state this SDK can't read: it can't tell whether the room is
-    // e-stopped, so it acts as if it is.
-    return Estop{"", "This SDK can't read the room's safety state (version " + v->dump() + "): update it."};
-  }
-  auto estop = state->find("estop");
-  if (estop == state->end() || !estop->is_object()) return std::nullopt;
-  auto at = estop->find("at");
-  if (at == estop->end() || !at->is_string()) return std::nullopt;
-  Estop out{at->get<std::string>(), std::nullopt};
-  auto reason = estop->find("reason");
-  if (reason != estop->end() && reason->is_string()) out.reason = reason->get<std::string>();
-  return out;
-}
-
 // ------------------------------------------------------------------ Core
 
 Core::Core(const Grant& grant)
     : roomId_(grant.roomId),
       identity_(grant.identity),
-      media_(grant.media),
+      settings_(grant.media),
       videoName_(grant.video.value_or("main")),
-      can_(grant.can) {}
+      can_(grant.can),
+      granted_(grant.can) {}
 
 Core::~Core() { close(); }
 
@@ -105,7 +66,7 @@ std::vector<std::string> Core::can() const {
 
 bool Core::has(const std::string& capability) const {
   std::lock_guard<std::mutex> lock(mu_);
-  return std::find(can_.begin(), can_.end(), capability) != can_.end();
+  return contains(can_, capability);
 }
 
 ConnectionState Core::state() const {
@@ -113,39 +74,60 @@ ConnectionState Core::state() const {
   return state_;
 }
 
-std::optional<Estop> Core::estop() const {
+std::optional<PauseState> Core::paused() const {
   std::lock_guard<std::mutex> lock(mu_);
-  return estop_;
+  return paused_;
+}
+
+std::vector<Participant> Core::participants() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<Participant> out;
+  if (roster_)
+    for (auto& entry : *roster_) out.push_back(entry.second);
+  return out;
 }
 
 void Core::requireCapability(const std::string& capability) const {
   if (!has(capability)) throw Error("insufficient_capability", "This connection can't " + capability + ".", 403);
 }
 
-// ------------------------------------------------------------------ data
+// ---------------------------------------------------------------- events
 
-void Core::send(const std::string& topic, const std::vector<std::uint8_t>& payload, const SendOptions& options) {
-  // Same order as sendAllowed: the connection, the capability, the e-stop, then the topic.
-  if (state() == ConnectionState::Disconnected) throw Error("not_connected", "This connection has ended.");
-  requireCapability(capability::DataPublish);
-  if (estop()) throw Error("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409);
-  if (isReservedTopic(topic))
-    throw Error("invalid_request", std::string("Topics starting with ") + ReservedTopicPrefix + " are reserved.");
-  sendAllowed(topic, payload, options);
+void Core::tell(Dispatcher::Task task, bool message) {
+  std::lock_guard<std::mutex> lock(waitingMu_);
+  if (!waiting_) {
+    events_.post(std::move(task));
+  } else if (!message || waiting_->size() < MaxWaitingMessages) {
+    waiting_->push_back(std::move(task));
+  }
 }
 
-void Core::sendAllowed(const std::string& topic, const std::vector<std::uint8_t>& payload,
-                       const SendOptions& options) {
-  if (state() == ConnectionState::Disconnected) throw Error("not_connected", "This connection has ended.");
+void Core::settle() {
+  std::lock_guard<std::mutex> lock(waitingMu_);
+  if (!waiting_) return;
+  for (auto& task : *waiting_) events_.post(std::move(task));
+  waiting_.reset();
+}
+
+// ------------------------------------------------------------------ data
+
+void Core::send(const std::string& topic, const std::string& payload, bool text, const SendOptions& options) {
+  if (isReservedTopic(topic))
+    throw Error("invalid_request", std::string("Topics starting with ") + ReservedTopicPrefix + " are reserved.");
+  sendAllowed(topic, payload, text, options);
+}
+
+void Core::sendAllowed(const std::string& topic, const std::string& payload, bool text, const SendOptions& options) {
+  if (state() == ConnectionState::Disconnected || !link_) throw Error("not_connected", "This connection has ended.");
+  if (!link_->up()) throw Error("not_connected", "The link to the room is down. It's being restored.");
   requireCapability(capability::DataPublish);
-  if (estop()) throw Error("estopped", "The room is e-stopped: nobody can send data until it's cleared.", 409);
+  if (paused()) throw Error("room_paused", "The room is paused: nobody can send data until it's resumed.", 409);
   if (topic.empty() || topic.size() > MaxTopicLength)
     throw Error("invalid_request", "A topic is 1 to 128 characters.");
   if (payload.size() > MaxPayloadBytes)
     throw Error("payload_too_large",
                 "A message is at most 15 KiB; this one is " + std::to_string(payload.size()) + " bytes.", 413);
-  if (!transport_) throw Error("not_connected", "This connection has ended.");
-  transport_->sendData(topic, payload, options.to.value_or(std::vector<std::string>{}), options.reliable);
+  link_->send(topic, payload, text, options.to, options.reliable);
 }
 
 Off Core::onData(const std::string& topic, std::function<void(const Message&)> handler) {
@@ -171,7 +153,7 @@ void Core::receive(Message message) {
     receiveRpc(message);
     return;
   }
-  events_.post([this, message = std::move(message)] { deliver(message); });
+  tell([this, message = std::move(message)] { deliver(message); }, true);
 }
 
 void Core::deliver(const Message& message) {
@@ -266,7 +248,7 @@ std::future<Json> Core::call(const std::string& identity, const std::string& met
   try {
     SendOptions to;
     to.to = std::vector<std::string>{identity};
-    sendAllowed(RpcTopic, std::vector<std::uint8_t>(text.begin(), text.end()), to);
+    sendAllowed(RpcTopic, text, true, to);
   } catch (...) {
     bool mine = false;
     {
@@ -295,7 +277,7 @@ void Core::receiveRpc(const Message& message) {
       std::lock_guard<std::mutex> lock(callsMu_);
       auto it = calls_.find(id);
       if (it == calls_.end()) return;
-      // Only the connection that was called can answer, and only when the media server says it's them.
+      // Only the connection that was called can answer. The relay says who sent it.
       if (!message.from || *message.from != it->second.to) return;
       call = it->second;
       calls_.erase(it);
@@ -315,10 +297,10 @@ void Core::receiveRpc(const Message& message) {
     return;
   }
   if (kind == "req") {
-    // The caller is who the media server says sent it, never what the request claims (DATA-4):
-    // a request whose sender isn't known yet goes unanswered, and its caller times out.
+    // The caller is who the relay says sent it, never what the request claims (DATA-4). A server
+    // has no connection to answer.
     if (!message.from || message.from->empty()) return;
-    events_.post([this, envelope = std::move(envelope), sender = *message.from] { answer(envelope, sender); });
+    tell([this, envelope = std::move(envelope), sender = *message.from] { answer(envelope, sender); }, true);
   }
 }
 
@@ -353,11 +335,18 @@ void Core::answer(const Json& request, const std::string& sender) {
       text = failure("rpc_error", "The handler failed.");
     }
   }
-  // Without data.publish (or while e-stopped) there's no way to answer: the caller times out.
+  // Without data.publish (or while the room is paused) there's no way to answer: the caller times out.
+  SendOptions to;
+  to.to = std::vector<std::string>{sender};
   try {
-    SendOptions to;
-    to.to = std::vector<std::string>{sender};
-    sendAllowed(RpcTopic, std::vector<std::uint8_t>(text.begin(), text.end()), to);
+    try {
+      sendAllowed(RpcTopic, text, true, to);
+    } catch (const Error& e) {
+      if (e.code() != "payload_too_large") throw;
+      // Say so instead of leaving the caller to its timeout.
+      const std::string why = "The answer to " + method + " is too large. " + e.what();
+      sendAllowed(RpcTopic, failure(e.code(), why), true, to);
+    }
   } catch (...) {
   }
 }
@@ -376,81 +365,148 @@ void Core::failCalls(const std::string& code, const std::string& message) {
 
 // ------------------------------------------------------------- the room
 
-void Core::ownGrant(const std::string& metadata) {
-  auto granted = grantedCan(metadata);
-  if (!granted) return;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    bool same = granted->size() == can_.size() &&
-                std::all_of(granted->begin(), granted->end(),
-                            [&](const std::string& c) { return std::find(can_.begin(), can_.end(), c) != can_.end(); });
-    if (same) return;
-    can_ = *granted;
+void Core::roomIs(const RoomSnapshot& room) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const bool first = !roster_;
+  std::map<std::string, Participant> now;
+  for (auto& p : room.participants) now[p.identity] = p;
+  if (!first) {
+    for (auto& entry : *roster_)
+      if (!now.count(entry.first)) tell([this, p = entry.second] { left.emit(p); });
+    for (auto& entry : now) {
+      auto had = roster_->find(entry.first);
+      if (had == roster_->end()) tell([this, p = entry.second] { joined.emit(p); });
+      else if (!same(had->second, entry.second)) tell([this, p = entry.second] { updated.emit(p); });
+    }
   }
-  events_.post([this, can = *granted] {
-    if (transport_) transport_->capabilitiesChanged();
+  roster_ = std::move(now);
+  if (first) {
+    // As it was when it joined: not a change. A failsafe made right after connect() has to know.
+    paused_ = room.paused;
+    events_.post([this, paused = room.paused.has_value()] { orderedPaused_ = paused; });
+  } else {
+    pause(room.paused);
+  }
+  granted_ = room.can;
+  settleCan();
+}
+
+void Core::participantJoined(const Participant& p) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (roster_) (*roster_)[p.identity] = p;
+  tell([this, p] { joined.emit(p); });
+}
+
+void Core::participantLeft(const Participant& p) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (roster_) roster_->erase(p.identity);
+  tell([this, p] { left.emit(p); });
+}
+
+void Core::participantUpdated(const Participant& p) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (roster_) (*roster_)[p.identity] = p;
+  tell([this, p] { updated.emit(p); });
+}
+
+void Core::setPaused(const std::optional<PauseState>& paused) {
+  std::lock_guard<std::mutex> lock(mu_);
+  pause(paused);
+}
+
+void Core::pause(const std::optional<PauseState>& paused) {
+  if (same(paused, paused_)) return;
+  paused_ = paused;
+  tell([this, paused] {
+    orderedPaused_ = paused.has_value();
+    pausedChanged.emit(paused);
+  });
+}
+
+void Core::refused(Refusal refusal) {
+  tell([this, refusal = std::move(refusal)] { refusals.emit(refusal); });
+}
+
+// --------------------------------------------------------- capabilities
+
+void Core::granted(const std::vector<std::string>& can) {
+  std::lock_guard<std::mutex> lock(mu_);
+  granted_ = can;
+  settleCan();
+}
+
+void Core::mediaAllows(const std::optional<std::vector<std::string>>& can) {
+  std::lock_guard<std::mutex> lock(mu_);
+  mediaCan_ = can;
+  settleCan();
+}
+
+void Core::settleCan() {
+  std::vector<std::string> can;
+  for (auto& c : granted_)
+    if (c == capability::DataPublish || !mediaCan_ || contains(*mediaCan_, c)) can.push_back(c);
+  const bool unchanged =
+      can.size() == can_.size() && std::all_of(can.begin(), can.end(), [&](auto& c) { return contains(can_, c); });
+  if (unchanged) return;
+  can_ = can;
+  tell([this, can = std::move(can)] {
+    if (media_) media_->capabilitiesChanged();
     capabilities.emit(can);
   });
 }
 
-void Core::roomMetadata(const std::string& metadata, bool quiet) {
-  auto estop = estopFrom(metadata);
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (sameEstop(estop, estop_)) return;
-    estop_ = estop;
-  }
-  events_.post([this, estop, quiet] {
-    orderedEstopped_ = estop.has_value();
-    if (!quiet) estopChanged.emit(estop);
+// ------------------------------------------------------------- the link
+
+void Core::linkState(Half half, ConnectionState state) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (state_ == ConnectionState::Disconnected) return;
+  (half == Half::Data ? dataDown_ : mediaDown_) = state != ConnectionState::Connected;
+  const auto now = dataDown_ || mediaDown_ ? ConnectionState::Reconnecting : ConnectionState::Connected;
+  if (now == state_) return;
+  state_ = now;
+  tell([this, now] {
+    orderedState_ = now;
+    if (now == ConnectionState::Connected) reconnected.emit();
+    else reconnecting.emit();
   });
 }
 
-void Core::link(ConnectionState state, const std::string& reason) {
+void Core::end(const std::string& reason) {
+  std::function<void()> release;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (state == state_ || state_ == ConnectionState::Disconnected) return;
-    state_ = state;
-  }
-  if (state == ConnectionState::Reconnecting) {
-    events_.post([this] {
-      orderedState_ = ConnectionState::Reconnecting;
-      reconnecting.emit();
-    });
-  } else if (state == ConnectionState::Connected) {
-    events_.post([this] {
-      orderedState_ = ConnectionState::Connected;
-      reconnected.emit();
-    });
-  } else {
-    failCalls("not_connected", "The connection ended before the answer came.");
-    events_.post([this, reason] {
+    if (state_ == ConnectionState::Disconnected) return;
+    state_ = ConnectionState::Disconnected;
+    release = release_;
+    tell([this, reason] {
       orderedState_ = ConnectionState::Disconnected;
       disconnected.emit(reason);
     });
   }
+  failCalls("not_connected", "The connection ended before the answer came.");
+  // After what's kept back for the app: letting go can take seconds.
+  if (release) timers_.after(SettleMs, std::move(release));
 }
 
-void Core::participantJoined(Participant p) {
-  events_.post([this, p = std::move(p)] { joined.emit(p); });
+void Core::onEnd(std::function<void()> release) {
+  std::lock_guard<std::mutex> lock(mu_);
+  release_ = std::move(release);
+  if (state_ == ConnectionState::Disconnected) timers_.post(release_);  // it ended first
 }
-void Core::participantLeft(Participant p) {
-  events_.post([this, p = std::move(p)] { left.emit(p); });
-}
-void Core::participantUpdated(Participant p) {
-  events_.post([this, p = std::move(p)] { updated.emit(p); });
-}
+
+// ---------------------------------------------------------------- media
+
 void Core::videoStream(std::shared_ptr<RemoteVideo> video) {
-  events_.post([this, video] { videoStarted.emit(video); });
+  tell([this, video] { videoStarted.emit(video); });
 }
 void Core::videoEnded(std::shared_ptr<RemoteVideo> video) {
-  events_.post([this, video] { videoStopped.emit(video); });
+  tell([this, video] { videoStopped.emit(video); });
 }
 void Core::audioStream(std::shared_ptr<RemoteAudio> audio) {
-  events_.post([this, audio] { audioStarted.emit(audio); });
+  tell([this, audio] { audioStarted.emit(audio); });
 }
 void Core::audioEnded(std::shared_ptr<RemoteAudio> audio) {
-  events_.post([this, audio] { audioStopped.emit(audio); });
+  tell([this, audio] { audioStopped.emit(audio); });
 }
 
 Failsafe Core::failsafe(const FailsafeOptions& options) {
@@ -478,6 +534,7 @@ Failsafe Core::failsafe(const FailsafeOptions& options) {
 
 void Core::close() {
   if (closed_.exchange(true)) return;
+  settle();
   failCalls("not_connected", "The connection ended before the answer came.");
   // Let what's queued (the disconnected event, a failsafe's stop) reach the app first.
   if (!events_.onThread()) {
