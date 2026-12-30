@@ -4,7 +4,7 @@ Every version of the library, newest first.
 
 ## [Unreleased]
 
-## [0.1.1] - 2026-12-29
+## [0.1.1] - 2026-12-30
 
 Fixes. Code written for 0.1.0 builds and runs unchanged.
 
