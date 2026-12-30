@@ -1,7 +1,7 @@
-// LiveKit (WebRTC) from C++, through LiveKit's C++ SDK. The media engine
-// calls the delegate on its own event thread, where a blocking call (sending
-// data, publishing) would deadlock: everything here only reports to the Core,
-// which runs the app's handlers on its own thread.
+// Video and audio over LiveKit (WebRTC), through LiveKit's C++ SDK. The media
+// engine calls the delegate on its own event thread, where a blocking call
+// (publishing) would deadlock: everything here only reports to the Core, which
+// runs the app's handlers on its own thread.
 
 #include <livekit/livekit.h>
 
@@ -18,9 +18,9 @@
 #include "connect.h"
 #include "droidhub/droidhub.h"
 #include "core.h"
+#include "media.h"
 #include "media_plan.h"
 #include "media_probe.h"
-#include "transport.h"
 
 namespace droidhub::detail {
 
@@ -154,8 +154,6 @@ livekit::TrackPublishOptions videoOptions(const VideoPlan& plan) {
   }
   return options;
 }
-
-Participant toParticipant(const livekit::Participant& p) { return participantFrom(p.identity(), p.name(), p.metadata()); }
 
 [[noreturn]] void rethrowAs(const char* code, const std::exception& e) { throw Error(code, e.what()); }
 
@@ -589,12 +587,12 @@ class LkRemoteAudio final : public RemoteAudio, public std::enable_shared_from_t
 
 // -------------------------------------------------------------- transport
 
-class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
+class LiveKitMedia final : public Media, public livekit::RoomDelegate {
  public:
-  LiveKitTransport(std::shared_ptr<Core> core, const Grant& grant)
+  LiveKitMedia(std::shared_ptr<Core> core, const Grant& grant)
       : core_(std::move(core)), identity_(grant.identity), room_(std::make_shared<livekit::Room>()) {}
 
-  ~LiveKitTransport() override {
+  ~LiveKitMedia() override {
     disconnect();
     room_->setDelegate(nullptr);
   }
@@ -613,9 +611,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
       throw Error("connect_failed", std::string("Couldn't join the room: ") + e.what());
     }
     if (!ok) throw Error("connect_failed", "Couldn't join the room.");
-    // Take in the room's state as of the join.
-    core_->roomMetadata(room_->roomInfo().metadata, true);
-    if (auto local = room_->localParticipant().lock()) core_->ownGrant(local->metadata());
+    if (auto local = room_->localParticipant().lock()) core_->mediaAllows(grantedCan(local->metadata()));
     {
       std::lock_guard<std::mutex> lock(mu_);
       for (auto& weak : room_->remoteParticipants()) {
@@ -627,25 +623,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
     subscriptions();
   }
 
-  // ---- Transport
-
-  void sendData(const std::string& topic, const std::vector<std::uint8_t>& data, const std::vector<std::string>& to,
-                bool reliable) override {
-    auto local = room_->localParticipant().lock();
-    if (!local) throw Error("not_connected", "This connection has ended.");
-    try {
-      local->publishData(data, reliable, to, topic);
-    } catch (const std::exception& e) {
-      throw Error(core_->state() == ConnectionState::Disconnected ? "not_connected" : "send_failed", e.what());
-    }
-  }
-
-  std::vector<Participant> participants() const override {
-    std::vector<Participant> out;
-    for (auto& weak : room_->remoteParticipants())
-      if (auto p = weak.lock()) out.push_back(toParticipant(*p));
-    return out;
-  }
+  // ---- Media
 
   std::vector<std::shared_ptr<RemoteVideo>> videos() const override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -740,10 +718,6 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
 
   // ---- RoomDelegate (the media engine's event thread: report, never block)
 
-  void onParticipantConnected(livekit::Room&, const livekit::ParticipantConnectedEvent& e) override {
-    if (e.participant) core_->participantJoined(toParticipant(*e.participant));
-  }
-
   void onParticipantDisconnected(livekit::Room&, const livekit::ParticipantDisconnectedEvent& e) override {
     if (!e.participant) return;
     {
@@ -751,37 +725,20 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
       for (auto it = publications_.begin(); it != publications_.end();)
         it = it->second.owner == e.participant->identity() ? publications_.erase(it) : std::next(it);
     }
-    core_->participantLeft(toParticipant(*e.participant));
   }
 
   void onParticipantMetadataChanged(livekit::Room&, const livekit::ParticipantMetadataChangedEvent& e) override {
-    if (!e.participant) return;
-    if (e.participant->identity() == identity_) core_->ownGrant(e.new_metadata);
-    else core_->participantUpdated(participantFrom(e.participant->identity(), e.participant->name(), e.new_metadata));
-  }
-
-  void onRoomMetadataChanged(livekit::Room&, const livekit::RoomMetadataChangedEvent& e) override {
-    core_->roomMetadata(e.new_metadata);
+    if (e.participant && e.participant->identity() == identity_) core_->mediaAllows(grantedCan(e.new_metadata));
   }
 
   void onReconnecting(livekit::Room&, const livekit::ReconnectingEvent&) override {
-    core_->link(ConnectionState::Reconnecting);
+    core_->linkState(Half::Media, ConnectionState::Reconnecting);
   }
   void onReconnected(livekit::Room&, const livekit::ReconnectedEvent&) override {
-    core_->link(ConnectionState::Connected);
+    core_->linkState(Half::Media, ConnectionState::Connected);
   }
   void onDisconnected(livekit::Room&, const livekit::DisconnectedEvent& e) override {
-    core_->link(ConnectionState::Disconnected, reasonOf(e.reason));
-  }
-
-  void onUserPacketReceived(livekit::Room&, const livekit::UserDataPacketEvent& e) override {
-    Message m;
-    m.topic = e.topic;
-    // A newcomer's first messages can arrive before the room announces it, and the
-    // media server then can't say who sent them: from stays unset.
-    if (e.participant) m.from = e.participant->identity();
-    m.bytes = e.data;
-    core_->receive(std::move(m));
+    core_->end(reasonOf(e.reason));
   }
 
   void onTrackPublished(livekit::Room&, const livekit::TrackPublishedEvent& e) override {
@@ -812,10 +769,11 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
   void onTrackSubscribed(livekit::Room& room, const livekit::TrackSubscribedEvent& e) override {
     if (!e.track || !e.publication || !e.participant) return;
     const std::string sid = e.publication->sid();
-    const Participant owner = toParticipant(*e.participant);
+    const std::string owner = e.participant->identity();
     if (e.track->kind() == livekit::TrackKind::KIND_VIDEO) {
-      std::string name = owner.video.value_or(e.publication->name().empty() ? "main" : e.publication->name());
-      auto video = std::make_shared<LkRemoteVideo>(room_, owner.identity, name, e.publication->name(), e.track);
+      const std::string name =
+          videoNameFrom(e.participant->metadata()).value_or(e.publication->name().empty() ? "main" : e.publication->name());
+      auto video = std::make_shared<LkRemoteVideo>(room_, owner, name, e.publication->name(), e.track);
       {
         std::lock_guard<std::mutex> lock(mu_);
         if (videos_.count(sid)) return;
@@ -824,7 +782,7 @@ class LiveKitTransport final : public Transport, public livekit::RoomDelegate {
       video->bind(room);
       core_->videoStream(video);
     } else if (e.track->kind() == livekit::TrackKind::KIND_AUDIO) {
-      auto sound = std::make_shared<LkRemoteAudio>(room_, owner.identity, e.publication->name());
+      auto sound = std::make_shared<LkRemoteAudio>(room_, owner, e.publication->name());
       {
         std::lock_guard<std::mutex> lock(mu_);
         if (sounds_.count(sid)) return;
@@ -942,12 +900,11 @@ void shutdownLiveKit() {
   if (initialized.exchange(false)) livekit::shutdown();
 }
 
-std::unique_ptr<Connection> connectLiveKit(const Grant& grant) {
+std::unique_ptr<Media> joinLiveKit(const Grant& grant, const std::shared_ptr<Core>& core) {
   initLiveKit();
-  auto core = std::make_shared<Core>(grant);
-  auto transport = std::make_unique<LiveKitTransport>(core, grant);
-  transport->join(grant);
-  return std::make_unique<Connection>(core, std::move(transport));
+  auto media = std::make_unique<LiveKitMedia>(core, grant);
+  media->join(grant);
+  return media;
 }
 
 }  // namespace droidhub::detail

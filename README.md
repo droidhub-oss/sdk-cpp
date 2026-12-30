@@ -6,9 +6,10 @@ drops. What the video and the data mean is up to your app.
 
 This is the C++ twin of [`@droidhub/sdk`](https://github.com/droidhub-oss/sdk-js)
 and the [Python SDK](https://github.com/droidhub-oss/sdk-python): the same
-rooms, data, RPC, e-stop and failsafe, call for call, in C++17. The transport
-underneath is WebRTC, through [LiveKit's C++ SDK](https://github.com/livekit/client-sdk-cpp);
-nothing about it leaks into your code.
+rooms, data, RPC, pause and failsafe, call for call, in C++17. Messages travel
+over a WebSocket, video and audio over WebRTC through
+[LiveKit's C++ SDK](https://github.com/livekit/client-sdk-cpp); nothing about
+either leaks into your code.
 
 Runs on Linux (x64 and arm64: Ubuntu 22.04 and later, Debian 12, Raspberry Pi
 OS 64-bit, Jetson) and macOS. It passes the
@@ -26,7 +27,7 @@ project(my_robot CXX)
 set(CMAKE_CXX_STANDARD 17)
 
 include(FetchContent)
-FetchContent_Declare(droidhub GIT_REPOSITORY https://github.com/droidhub-oss/sdk-cpp.git GIT_TAG v0.1.1)
+FetchContent_Declare(droidhub GIT_REPOSITORY https://github.com/droidhub-oss/sdk-cpp.git GIT_TAG v0.2.0)
 FetchContent_MakeAvailable(droidhub)
 
 add_executable(my_robot main.cpp)
@@ -58,7 +59,7 @@ void run() {
   auto conn = dh.connect();                              // a stream key knows its room
 
   // Stop the motors when commands stop: 500 ms of silence, the pilot leaving,
-  // the e-stop, or the link dropping.
+  // the room being paused, or the link dropping.
   droidhub::FailsafeOptions safety;
   safety.topics = std::vector<std::string>{"drive"};
   auto failsafe = conn->failsafe(safety);
@@ -121,7 +122,7 @@ device that moves, wait for it on a thread of your own.
 
 | | |
 |---|---|
-| `conn->data.send(topic, payload, {to, reliable})` | Send text or bytes (1 byte to 15 KiB; an empty payload isn't delivered) to everyone, or to `to`. `reliable = false` for a stream of positions. `sendJson()` for JSON. Needs `data.publish`; fails while e-stopped. Topics starting with `dh.` are reserved. |
+| `conn->data.send(topic, payload, {to, reliable})` | Send text or bytes, up to 15 KiB, to everyone, or to `to`. Every message arrives, in order, unless `reliable = false`: that's for a stream of positions, where only the newest matters once a link is slow. `sendJson()` for JSON. Needs `data.publish`; fails with `room_paused` while the room is paused and `not_connected` while the link is down. Topics starting with `dh.` are reserved. |
 | `conn->data.on(topic, handler)` | Receive a topic, or every topic with `"*"`. `m.from` is unset for a message your server sent. |
 | `conn->rpc.call(identity, method, payload, timeoutMs)` | Call a method on another connection. Returns a `std::future<Json>`; `get()` throws `rpc_timeout`, `rpc_unknown_method` or the handler's own code. |
 | `conn->rpc.handle(method, handler)` | Answer a method. Return JSON; throw `droidhub::Error` to fail with its code. |
@@ -131,9 +132,20 @@ device that moves, wait for it on a thread of your own.
 | `conn->audio.publish({48000, 1})` | Publish 16-bit PCM; `pushFrame()` 10 ms at a time, `mute()`, `unmute()`. About a second of sound can wait; past that, `pushFrame()` blocks until there's room. |
 | `conn->audio.onStream(handler)` | Someone's sound arrived; `onFrame()` for its PCM. |
 | `conn->failsafe({topics, timeoutMs})` | See below. |
-| `conn->onEstop`, `onCapabilities`, `onParticipantJoined`, `onParticipantLeft`, `onParticipantUpdated`, `onReconnecting`, `onReconnected`, `onDisconnected` | Events. Each returns a function that unsubscribes. |
-| `conn->can()`, `estop()`, `state()`, `participants()`, `media()` | What it may do, the room's e-stop, the link, who's there, the room's media settings. |
+| `conn->onPaused`, `onRefused`, `onCapabilities`, `onParticipantJoined`, `onParticipantLeft`, `onParticipantUpdated`, `onReconnecting`, `onReconnected`, `onDisconnected` | Events. Each returns a function that unsubscribes. `onRefused` is a message you sent that wasn't carried, and why. |
+| `conn->can()`, `paused()`, `state()`, `participants()`, `media()` | What it may do, the room's pause, the link, who's there, the room's media settings. |
 | `conn->disconnect()` | Leave. Destroying the connection leaves too. |
+
+A connection that drops comes back by itself, as the same identity, for up to a
+minute. Until then `state()` is `Reconnecting`, sending data fails with
+`not_connected`, and `onReconnecting` and `onReconnected` say when. Messages
+others sent meanwhile are lost.
+
+A connection with only `data.publish` never starts WebRTC. To publish or
+receive media, ask for it when you connect: `media_fixed` says it's too late.
+
+Your server can pause a room with `dh.room(id).pause(reason)` and `resume()`.
+Nobody can send data while it's paused; video and audio carry on.
 
 When a connection ends, by `disconnect()` or by destroying it, its failsafes
 stop with `disconnected` and `onDisconnected` runs before the destructor
@@ -194,11 +206,11 @@ input makes it active, and it stops, once, for the first of:
 
 - `timeout`: no input for `timeoutMs` (default 500; 0 turns the timer off)
 - `sender_left`: whoever sent the latest input left the room
-- `estop`: the room's e-stop latched
+- `paused`: the room was paused
 - `reconnecting`, `disconnected`: the link dropped or ended
 
-It comes back only with new input, never by itself when the e-stop clears or
-the link returns. Messages still reach your handlers while it's stopped: check
+It comes back only with new input, never by itself when the room resumes or the
+link returns. Messages still reach your handlers while it's stopped: check
 `failsafe.active()`.
 
 ## Errors
@@ -218,9 +230,10 @@ their `Retry-After`, and reads that fail in transit are retried, up to
 cmake -B build && cmake --build build -j && ./build/droidhub_tests
 ```
 
-The unit tests run everything but the media engine, against a fake. The media
-test sends encoded video and sound through a real media server and counts the
-frames at each step, from the camera to the viewer's handler. It needs [`livekit-server`](https://github.com/livekit/livekit/releases)
+The unit tests run everything but the media engine, against a stand-in for the
+data service. The media test sends encoded video and sound through a real media
+server and counts the frames at each step, from the camera to the viewer's
+handler. It needs [`livekit-server`](https://github.com/livekit/livekit/releases)
 and Python 3, and no DroidHub account:
 
 ```sh

@@ -3,6 +3,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,7 +15,8 @@ namespace droidhub {
 
 namespace detail {
 class Core;
-class Transport;
+class Link;
+class Media;
 struct FailsafeImpl;
 }  // namespace detail
 
@@ -107,8 +109,9 @@ class RemoteAudio {
 /**
  * Says when a device should stop moving. Input (data on the watched topics)
  * makes it active; it stops once per stop, for the first of: no input for
- * timeoutMs, the sender leaving, the e-stop, the link dropping. Only new input
- * makes it active again, never the e-stop clearing or the link coming back.
+ * timeoutMs, the sender leaving, the room being paused, the link dropping. Only
+ * new input makes it active again, never the room resuming or the link coming
+ * back.
  */
 class Failsafe {
  public:
@@ -143,7 +146,8 @@ class Failsafe {
  */
 class Connection {
  public:
-  Connection(std::shared_ptr<detail::Core> core, std::unique_ptr<detail::Transport> transport);
+  Connection(std::shared_ptr<detail::Core> core, std::unique_ptr<detail::Link> link,
+             std::unique_ptr<detail::Media> media);
   ~Connection();
   Connection(const Connection&) = delete;
   Connection& operator=(const Connection&) = delete;
@@ -151,9 +155,11 @@ class Connection {
   class DataApi {
    public:
     /**
-     * Send on a topic. Needs data.publish, and fails while the room is
-     * e-stopped. Topics are 1 to 128 characters (dh.… are reserved), payloads
-     * 1 byte to 15 KiB: an empty one isn't delivered.
+     * Send on a topic. Needs data.publish. Fails with room_paused while the
+     * room is paused, and not_connected while the link is down. Topics are 1 to
+     * 128 characters (dh.… are reserved), payloads up to 15 KiB. Returns once
+     * the message is in line; with more than 1 MiB waiting for a slow link, it
+     * waits for room first.
      */
     void send(const std::string& topic, const std::string& payload, const SendOptions& options = {});
     void send(const std::string& topic, const std::vector<std::uint8_t>& payload, const SendOptions& options = {});
@@ -176,7 +182,7 @@ class Connection {
     /**
      * Call `method` on the connection named `identity`. The future holds the
      * answer, or throws Error: rpc_timeout after timeoutMs (default 10 s),
-     * rpc_unknown_method, the handler's own code, not_connected, estopped.
+     * rpc_unknown_method, the handler's own code, not_connected, room_paused.
      */
     std::future<Json> call(const std::string& identity, const std::string& method, const Json& payload = nullptr,
                            std::optional<double> timeoutMs = std::nullopt);
@@ -232,8 +238,8 @@ class Connection {
   /** What this connection may do now; follows changes your server makes. */
   std::vector<std::string> can() const;
   ConnectionState state() const;
-  /** The room's e-stop while it's latched: nobody can send data until it's cleared. */
-  std::optional<Estop> estop() const;
+  /** Set while the room is paused: nobody can send data until it's resumed. */
+  std::optional<PauseState> paused() const;
   /** How the room asks connections to publish, from its settings; null with servers that don't send it. */
   Json media() const;
   /** Everyone else in the room right now. */
@@ -241,9 +247,9 @@ class Connection {
 
   /**
    * For devices: say when to stop moving. Data on `topics` is input; it stops
-   * after timeoutMs (default 500) without any, when its sender leaves, on the
-   * e-stop and when the link drops. Messages still reach your handlers: check
-   * active() to ignore input while stopped.
+   * after timeoutMs (default 500) without any, when its sender leaves, when
+   * the room is paused and when the link drops. Messages still reach your
+   * handlers: check active() to ignore input while stopped.
    */
   Failsafe failsafe(const FailsafeOptions& options = {});
 
@@ -252,8 +258,10 @@ class Connection {
   Off onParticipantUpdated(std::function<void(const Participant&)> handler);
   /** This connection's capabilities changed. */
   Off onCapabilities(std::function<void(const std::vector<std::string>&)> handler);
-  /** The e-stop latched (an Estop) or cleared (nullopt). */
-  Off onEstop(std::function<void(const std::optional<Estop>&)> handler);
+  /** The room was paused (since when and why) or resumed (nullopt). */
+  Off onPaused(std::function<void(const std::optional<PauseState>&)> handler);
+  /** A message you sent wasn't carried: the room was paused as it went out, say. */
+  Off onRefused(std::function<void(const Refusal&)> handler);
   Off onReconnecting(std::function<void()> handler);
   Off onReconnected(std::function<void()> handler);
   /**
@@ -268,8 +276,13 @@ class Connection {
   void disconnect();
 
  private:
+  /** Let go of the link and the media. Returns once that's done, whoever started it. */
+  void release();
+
   std::shared_ptr<detail::Core> core_;
-  std::unique_ptr<detail::Transport> transport_;
+  std::unique_ptr<detail::Link> link_;
+  std::unique_ptr<detail::Media> media_;
+  std::once_flag released_;
 };
 
 }  // namespace droidhub

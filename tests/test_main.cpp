@@ -1,5 +1,6 @@
-// Unit tests: everything but the LiveKit transport, which a fake replaces.
-// Two fake connections can be wired together so data and RPC go both ways.
+// Unit tests: everything but video and audio over LiveKit, which a fake
+// replaces. Two connections with fake links can be wired together so data and
+// RPC go both ways; tests/link_test.cpp has the real link.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
@@ -14,17 +15,20 @@
 #include <chrono>
 #include <thread>
 
+#include "connect.h"
 #include "core.h"
 #include "droidhub/droidhub.h"
 #include "http.h"
+#include "media.h"
 #include "media_plan.h"
-#include "transport.h"
 
 using namespace droidhub;
 using namespace std::chrono_literals;
 
 namespace droidhub::detail {
-std::unique_ptr<Connection> connectLiveKit(const Grant&) { throw Error("unsupported", "No LiveKit in the unit tests."); }
+std::unique_ptr<Media> joinLiveKit(const Grant&, const std::shared_ptr<Core>&) {
+  throw Error("unsupported", "No LiveKit in the unit tests.");
+}
 void shutdownLiveKit() {}
 }  // namespace droidhub::detail
 
@@ -47,42 +51,31 @@ struct Sent {
   bool reliable;
 };
 
-class FakeTransport : public detail::Transport {
+class FakeLink : public detail::Link {
  public:
-  explicit FakeTransport(std::string identity) : identity_(std::move(identity)) {}
+  explicit FakeLink(std::string identity) : identity_(std::move(identity)) {}
 
-  void sendData(const std::string& topic, const std::vector<std::uint8_t>& data, const std::vector<std::string>& to,
-                bool reliable) override {
+  bool up() const override { return !down; }
+  void send(const std::string& topic, const std::string& payload, bool,
+            const std::optional<std::vector<std::string>>& to, bool reliable) override {
+    const auto only = to.value_or(std::vector<std::string>{});
     {
       std::lock_guard<std::mutex> lock(mu);
-      sent.push_back({topic, std::string(data.begin(), data.end()), to, reliable});
+      sent.push_back({topic, payload, only, reliable});
     }
     if (drop) return;
     if (auto peer = peerCore.lock()) {
-      if (!to.empty() && std::find(to.begin(), to.end(), peer->identity()) == to.end()) return;
+      if (to && std::find(only.begin(), only.end(), peer->identity()) == only.end()) return;
       Message m;
       m.topic = topic;
       m.from = spoofFrom ? *spoofFrom : identity_;
-      m.bytes = data;
+      m.bytes.assign(payload.begin(), payload.end());
       peer->receive(m);
     }
   }
-  std::vector<Participant> participants() const override { return {}; }
-  std::vector<std::shared_ptr<RemoteVideo>> videos() const override { return {}; }
-  std::vector<std::shared_ptr<RemoteAudio>> sounds() const override { return {}; }
-  std::shared_ptr<LocalVideo> publishVideo(const FrameSource&, const detail::VideoPlan&, const std::string&) override {
-    throw Error("unsupported", "fake");
-  }
-  std::shared_ptr<LocalEncodedVideo> publishEncoded(const EncodedSource&, const detail::VideoPlan&,
-                                                    const std::string&) override {
-    throw Error("unsupported", "fake");
-  }
-  std::shared_ptr<LocalAudio> publishAudio(const AudioFormat&, const detail::AudioPlan&) override {
-    throw Error("unsupported", "fake");
-  }
-  void disconnect() override {
+  void close() override {
     if (onLeave) onLeave();
-    disconnected = true;
+    closed = true;
   }
 
   std::vector<Sent> sentCopy() {
@@ -95,13 +88,36 @@ class FakeTransport : public detail::Transport {
   std::optional<std::string> spoofFrom;
   std::function<void()> onLeave;
   std::atomic<bool> drop{false};
-  std::atomic<bool> disconnected{false};
+  std::atomic<bool> down{false};
+  std::atomic<bool> closed{false};
   std::mutex mu;
   std::vector<Sent> sent;
 };
 
+class FakeMedia : public detail::Media {
+ public:
+  std::vector<std::shared_ptr<RemoteVideo>> videos() const override { return {}; }
+  std::vector<std::shared_ptr<RemoteAudio>> sounds() const override { return {}; }
+  std::shared_ptr<LocalVideo> publishVideo(const FrameSource&, const detail::VideoPlan&, const std::string&) override {
+    throw Error("unsupported", "fake");
+  }
+  std::shared_ptr<LocalEncodedVideo> publishEncoded(const EncodedSource&, const detail::VideoPlan&,
+                                                    const std::string&) override {
+    throw Error("unsupported", "fake");
+  }
+  std::shared_ptr<LocalAudio> publishAudio(const AudioFormat&, const detail::AudioPlan&) override {
+    throw Error("unsupported", "fake");
+  }
+  void capabilitiesChanged() override { ++changes; }
+  void disconnect() override { disconnected = true; }
+
+  std::atomic<int> changes{0};
+  std::atomic<bool> disconnected{false};
+};
+
 Grant grantFor(const std::string& identity, std::vector<std::string> can = {"data.publish"}) {
   Grant g;
+  g.dataKind = "websocket";
   g.transportKind = "livekit";
   g.roomId = "room_1";
   g.identity = identity;
@@ -111,21 +127,28 @@ Grant grantFor(const std::string& identity, std::vector<std::string> can = {"dat
 
 struct Side {
   std::shared_ptr<detail::Core> core;
-  FakeTransport* transport;
+  FakeLink* link;
+  FakeMedia* media;
   std::unique_ptr<Connection> conn;
 };
 
-Side make(const std::string& identity, std::vector<std::string> can = {"data.publish"}) {
-  auto core = std::make_shared<detail::Core>(grantFor(identity, std::move(can)));
-  auto transport = std::make_unique<FakeTransport>(identity);
-  FakeTransport* raw = transport.get();
-  auto conn = std::make_unique<Connection>(core, std::move(transport));
-  return {core, raw, std::move(conn)};
+/** A connection that has joined. */
+Side make(const std::string& identity, std::vector<std::string> can = {"data.publish"},
+          std::optional<PauseState> paused = std::nullopt) {
+  auto core = std::make_shared<detail::Core>(grantFor(identity, can));
+  auto link = std::make_unique<FakeLink>(identity);
+  auto media = std::make_unique<FakeMedia>();
+  FakeLink* rawLink = link.get();
+  FakeMedia* rawMedia = media.get();
+  auto conn = std::make_unique<Connection>(core, std::move(link), std::move(media));
+  core->roomIs({can, paused, {}});
+  core->settle();
+  return {core, rawLink, rawMedia, std::move(conn)};
 }
 
 void wire(Side& a, Side& b) {
-  a.transport->peerCore = b.core;
-  b.transport->peerCore = a.core;
+  a.link->peerCore = b.core;
+  b.link->peerCore = a.core;
 }
 
 Message msg(const std::string& topic, const std::string& text, std::optional<std::string> from = "pilot") {
@@ -136,8 +159,11 @@ Message msg(const std::string& topic, const std::string& text, std::optional<std
   return m;
 }
 
-const char* EstopMeta = R"({"droidhub":{"v":1,"controller":null,"estop":{"at":"2026-12-29T10:00:00Z","reason":"test"}}})";
-const char* ClearMeta = R"({"droidhub":{"v":1,"controller":null,"estop":null}})";
+const PauseState Held{"2026-12-29T10:00:00Z", "test"};
+
+Participant person(const std::string& identity, std::optional<std::string> name = std::nullopt) {
+  return Participant{identity, std::move(name), {"data.publish"}, std::nullopt};
+}
 
 template <typename F>
 std::string codeOf(F fn) {
@@ -312,38 +338,17 @@ TEST_CASE("ERR-6: timeoutSeconds 0 sets no limit") {
 
 // ------------------------------------------------------- the room's state
 
-TEST_CASE("ESTOP-1/4: the e-stop comes from the room's metadata, and an unknown version fails safe") {
-  CHECK_FALSE(detail::estopFrom(""));
-  CHECK_FALSE(detail::estopFrom("not json"));
-  CHECK_FALSE(detail::estopFrom(ClearMeta));
-  CHECK_FALSE(detail::estopFrom(R"({"other":1})"));
-  auto e = detail::estopFrom(EstopMeta);
-  REQUIRE(e);
-  CHECK(e->at == "2026-12-29T10:00:00Z");
-  CHECK(e->reason == "test");
-  // No v at all (an older server): read as usual.
-  CHECK(detail::estopFrom(R"({"droidhub":{"estop":{"at":"t","reason":null}}})")->reason == std::nullopt);
-  // A version this SDK can't read: treated as e-stopped.
-  CHECK(detail::estopFrom(R"({"droidhub":{"v":2,"estop":null}})"));
-  CHECK(detail::estopFrom(R"({"droidhub":{"v":"1","estop":null}})"));
-  CHECK(detail::estopFrom(R"({"droidhub":{"v":null,"estop":null}})"));
-  CHECK(detail::estopFrom(R"({"droidhub":{"v":true,"estop":null}})"));
-  CHECK(detail::estopFrom(R"({"droidhub":{"v":2,"estop":null}})")->reason->find("update") != std::string::npos);
-}
-
-TEST_CASE("participants and capabilities come from metadata") {
+TEST_CASE("what the media server's metadata says") {
   CHECK_FALSE(detail::grantedCan(""));
   CHECK_FALSE(detail::grantedCan(R"({"camera":"front"})"));
   CHECK(*detail::grantedCan(R"({"can":["data.publish",3,"video.publish"]})") ==
         std::vector<std::string>{"data.publish", "video.publish"});
-  auto p = detail::participantFrom("pilot", "", R"({"can":["data.publish"],"camera":"front"})");
-  CHECK(p.identity == "pilot");
-  CHECK_FALSE(p.name);
-  CHECK(p.video == "front");
-  CHECK(p.can.size() == 1);
+  CHECK_FALSE(detail::videoNameFrom("not json"));
+  CHECK_FALSE(detail::videoNameFrom(R"({"camera":7})"));
+  CHECK(detail::videoNameFrom(R"({"camera":"front"})") == "front");
 }
 
-TEST_CASE("CAP-1: capabilities follow the connection's own metadata, announced once per change") {
+TEST_CASE("CAP-1: a capability counts once both halves allow it, announced once per change") {
   auto a = make("rover");
   std::atomic<int> events{0};
   std::vector<std::string> last;
@@ -353,35 +358,89 @@ TEST_CASE("CAP-1: capabilities follow the connection's own metadata, announced o
     last = can;
     ++events;
   });
-  a.core->ownGrant(R"({"can":["data.publish"]})");  // same: nothing
-  a.core->ownGrant(R"({"can":["data.publish","video.publish"]})");
-  a.core->ownGrant(R"({"can":["video.publish","data.publish"]})");  // same set: nothing
+  a.core->mediaAllows(std::vector<std::string>{});  // data.publish doesn't depend on the media server
+  a.core->granted({"data.publish"});                // same: nothing
+  a.core->granted({"data.publish", "video.publish"});
+  std::this_thread::sleep_for(20ms);
+  CHECK(events == 0);  // the media server hasn't caught up
+  a.core->mediaAllows(std::vector<std::string>{"video.publish"});
+  a.core->granted({"video.publish", "data.publish"});  // same set: nothing
   CHECK(waitFor([&] { return events == 1; }));
   std::this_thread::sleep_for(20ms);
   CHECK(events == 1);
+  CHECK(a.media->changes == 1);  // subscriptions follow
   CHECK(a.conn->can().size() == 2);
-  a.core->ownGrant(R"({"camera":"x"})");  // doesn't say: nothing
-  std::this_thread::sleep_for(20ms);
-  CHECK(events == 1);
+  a.core->mediaAllows(std::nullopt);  // it doesn't say: nothing
+  a.core->granted({"data.publish"});  // taken away: at once
+  CHECK(waitFor([&] { return events == 2; }));
+  CHECK(a.conn->can() == std::vector<std::string>{"data.publish"});
 }
 
-TEST_CASE("ESTOP-3: a change emits an event; the state at join is quiet") {
-  auto a = make("rover");
-  std::atomic<int> latched{0}, cleared{0};
-  a.conn->onEstop([&](const std::optional<Estop>& e) { e ? ++latched : ++cleared; });
-  a.core->roomMetadata(EstopMeta, true);
+TEST_CASE("a pause is an event; the room's state at join isn't") {
+  auto a = make("rover", {"data.publish"}, Held);
+  std::atomic<int> paused{0}, resumed{0};
+  a.conn->onPaused([&](const std::optional<PauseState>& p) { p ? ++paused : ++resumed; });
   std::this_thread::sleep_for(20ms);
-  CHECK(latched == 0);
-  CHECK(a.conn->estop());
-  a.core->roomMetadata(ClearMeta);
-  a.core->roomMetadata(ClearMeta);  // no change
-  a.core->roomMetadata(EstopMeta);
-  CHECK(waitFor([&] { return cleared == 1 && latched == 1; }));
+  CHECK(paused == 0);
+  REQUIRE(a.conn->paused());
+  CHECK(a.conn->paused()->reason == "test");
+  a.core->setPaused(std::nullopt);
+  a.core->setPaused(std::nullopt);  // no change
+  a.core->setPaused(Held);
+  CHECK(waitFor([&] { return resumed == 1 && paused == 1; }));
+}
+
+TEST_CASE("who's there: kept up to date, and what changed during a drop is announced") {
+  auto a = make("rover");
+  std::mutex mu;
+  std::vector<std::string> seen;
+  auto note = [&](const char* what) {
+    return [&, what](const Participant& p) {
+      std::lock_guard<std::mutex> lock(mu);
+      seen.push_back(std::string(what) + " " + p.identity);
+    };
+  };
+  a.conn->onParticipantJoined(note("joined"));
+  a.conn->onParticipantLeft(note("left"));
+  a.conn->onParticipantUpdated(note("updated"));
+  auto got = [&](std::vector<std::string> want) {
+    return waitFor([&] {
+      std::lock_guard<std::mutex> lock(mu);
+      return seen == want;
+    });
+  };
+  a.core->participantJoined(person("pilot"));
+  a.core->participantJoined(person("viewer"));
+  a.core->participantUpdated(person("viewer", "Vi"));
+  CHECK(got({"joined pilot", "joined viewer", "updated viewer"}));
+  CHECK(a.conn->participants().size() == 2);
+  a.core->roomIs({{"data.publish"}, std::nullopt, {person("viewer", "Viewer"), person("second")}});
+  CHECK(got({"joined pilot", "joined viewer", "updated viewer", "left pilot", "joined second", "updated viewer"}));
+  CHECK(a.conn->participants().size() == 2);
+}
+
+TEST_CASE("what arrived before the app could listen is handed over in order") {
+  auto core = std::make_shared<detail::Core>(grantFor("rover"));
+  Connection conn(core, std::make_unique<FakeLink>("rover"), std::make_unique<FakeMedia>());
+  core->roomIs({{"data.publish"}, std::nullopt, {person("pilot")}});
+  core->receive(msg("drive", "1"));
+  core->participantLeft(person("pilot"));
+  core->start();
+  // connect() has returned: a handler and a failsafe added now miss nothing.
+  FailsafeOptions noTimer;
+  noTimer.timeoutMs = 0;
+  auto failsafe = conn.failsafe(noTimer);
+  std::atomic<int> drives{0};
+  conn.data.on("drive", [&](const Message&) { ++drives; });
+  CHECK(waitFor([&] { return failsafe.state() == FailsafeState::Stopped; }));
+  CHECK((failsafe.reason() == FailsafeReason::SenderLeft));
+  CHECK(drives == 1);
+  CHECK(conn.participants().empty());
 }
 
 // ------------------------------------------------------------------- data
 
-TEST_CASE("DATA-5: sending refuses in order: ended, capability, e-stop, then topic and size") {
+TEST_CASE("DATA-5: sending refuses in order: ended, link, capability, pause, then topic and size") {
   SUBCASE("capability") {
     auto a = make("viewer", {"video.receive"});
     auto err = codeOf([&] { a.conn->data.send("drive", "x"); });
@@ -391,13 +450,18 @@ TEST_CASE("DATA-5: sending refuses in order: ended, capability, e-stop, then top
     } catch (const Error& e) {
       CHECK(e.status() == 403);
     }
-    CHECK(a.transport->sentCopy().empty());
+    CHECK(a.link->sentCopy().empty());
   }
-  SUBCASE("e-stop before topic checks") {
-    auto a = make("rover");
-    a.core->roomMetadata(EstopMeta, true);
-    CHECK(codeOf([&] { a.conn->data.send("dh.x", "x"); }) == "estopped");
-    CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "estopped");
+  SUBCASE("the pause before the topic") {
+    auto a = make("rover", {"data.publish"}, Held);
+    CHECK(codeOf([&] { a.conn->data.send("dh.x", "x"); }) == "invalid_request");  // reserved, whatever the room's state
+    CHECK(codeOf([&] { a.conn->data.send("", "x"); }) == "room_paused");
+    CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "room_paused");
+  }
+  SUBCASE("the link before the capability") {
+    auto a = make("viewer", {"video.receive"});
+    a.link->down = true;
+    CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "not_connected");
   }
   SUBCASE("topics and sizes") {
     auto a = make("rover");
@@ -407,7 +471,7 @@ TEST_CASE("DATA-5: sending refuses in order: ended, capability, e-stop, then top
     CHECK(codeOf([&] { a.conn->data.send(std::string(128, 't'), "x"); }) == "");
     CHECK(codeOf([&] { a.conn->data.send("big", std::string(15 * 1024 + 1, 'x')); }) == "payload_too_large");
     CHECK(codeOf([&] { a.conn->data.send("big", std::string(15 * 1024, 'x')); }) == "");
-    CHECK(a.transport->sentCopy().size() == 2);
+    CHECK(a.link->sentCopy().size() == 2);
   }
   SUBCASE("ended") {
     auto a = make("rover");
@@ -416,13 +480,13 @@ TEST_CASE("DATA-5: sending refuses in order: ended, capability, e-stop, then top
   }
 }
 
-TEST_CASE("DATA-1: options reach the transport") {
+TEST_CASE("DATA-1: options reach the link") {
   auto a = make("rover");
   SendOptions lossy;
   lossy.reliable = false;
   lossy.to = std::vector<std::string>{"pilot"};
   a.conn->data.sendJson("telemetry", Json{{"volts", 11.7}}, lossy);
-  auto sent = a.transport->sentCopy();
+  auto sent = a.link->sentCopy();
   REQUIRE(sent.size() == 1);
   CHECK(sent[0].topic == "telemetry");
   CHECK(sent[0].text == R"({"volts":11.7})");
@@ -487,7 +551,7 @@ TEST_CASE("RPC-1/2: calls both ways, with codes passed through") {
   CHECK(codeOfCall("bad").first == "rpc_error");  // a result that can't be encoded
 
   // The request went to the callee only, reliably, on dh.rpc.
-  auto first = a.transport->sentCopy().front();
+  auto first = a.link->sentCopy().front();
   CHECK(first.topic == "dh.rpc");
   CHECK(first.reliable);
   CHECK(first.to == std::vector<std::string>{"rover"});
@@ -502,7 +566,7 @@ TEST_CASE("RPC-2: a call times out with rpc_timeout") {
   auto a = make("pilot");
   auto b = make("rover");
   wire(a, b);
-  a.transport->drop = true;
+  a.link->drop = true;
   auto started = std::chrono::steady_clock::now();
   CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery", nullptr, 50).get(); }) == "rpc_timeout");
   CHECK(std::chrono::steady_clock::now() - started >= 45ms);
@@ -513,22 +577,30 @@ TEST_CASE("RPC-3: only the callee's answer resolves a call") {
   auto b = make("rover");
   wire(a, b);
   b.conn->rpc.handle("battery", [](const Json&, const RpcContext&) { return Json(1); });
-  b.transport->spoofFrom = "someone-else";
+  b.link->spoofFrom = "someone-else";
   CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery", nullptr, 100).get(); }) == "rpc_timeout");
 }
 
-TEST_CASE("RPC-4: calls refuse while e-stopped and fail when the link ends") {
+TEST_CASE("RPC-4: calls refuse while the room is paused and fail when the connection ends") {
   auto a = make("pilot");
   auto b = make("rover");
   wire(a, b);
-  a.core->roomMetadata(EstopMeta, true);
-  CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery").get(); }) == "estopped");
-  a.core->roomMetadata(ClearMeta, true);
+  a.core->setPaused(Held);
+  CHECK(codeOf([&] { a.conn->rpc.call("rover", "battery").get(); }) == "room_paused");
+  a.core->setPaused(std::nullopt);
 
-  a.transport->drop = true;
+  a.link->drop = true;
   auto pending = a.conn->rpc.call("rover", "battery");
-  a.core->link(ConnectionState::Disconnected, "network");
+  a.core->end("network");
   CHECK(codeOf([&] { pending.get(); }) == "not_connected");
+}
+
+TEST_CASE("RPC-2: an answer that's too large says so") {
+  auto a = make("pilot");
+  auto b = make("rover");
+  wire(a, b);
+  b.conn->rpc.handle("log", [](const Json&, const RpcContext&) { return Json(std::string(16 * 1024, 'x')); });
+  CHECK(codeOf([&] { a.conn->rpc.call("rover", "log").get(); }) == "payload_too_large");
 }
 
 TEST_CASE("a handler can wait on a call of its own") {
@@ -617,7 +689,7 @@ TEST_CASE("FS-3: the sender leaving stops it") {
   CHECK(waitFor([&] { return w.get() == std::vector<std::string>{"stop sender_left"}; }));
 }
 
-TEST_CASE("FS-4/5: e-stop and link stop it; only input brings it back") {
+TEST_CASE("FS-4/5: the pause and the link stop it; only input brings it back") {
   // Declared before the connection: its failsafes stop (and call back) when it ends.
   Watch w;
   auto a = make("rover");
@@ -625,56 +697,55 @@ TEST_CASE("FS-4/5: e-stop and link stop it; only input brings it back") {
   listen(f, w);
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return f.active(); }));
-  a.core->roomMetadata(EstopMeta);
+  a.core->setPaused(Held);
   CHECK(waitFor([&] { return w.size() == 1; }));
-  CHECK(w.get()[0] == "stop estop");
-  a.core->receive(msg("drive", "x"));  // ignored while e-stopped
-  a.core->roomMetadata(ClearMeta);     // clearing doesn't resume
+  CHECK(w.get()[0] == "stop paused");
+  a.core->receive(msg("drive", "x"));  // ignored while paused
+  a.core->setPaused(std::nullopt);     // resuming the room doesn't resume it
   std::this_thread::sleep_for(30ms);
   CHECK((f.state() == FailsafeState::Stopped));
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return w.size() == 2; }));
-  a.core->link(ConnectionState::Reconnecting);
+  a.core->linkState(detail::Half::Data, ConnectionState::Reconnecting);
   CHECK(waitFor([&] { return w.size() == 3; }));
   CHECK(w.get()[2] == "stop reconnecting");
-  a.core->link(ConnectionState::Connected);  // coming back doesn't resume
+  a.core->linkState(detail::Half::Data, ConnectionState::Connected);  // coming back doesn't resume
   std::this_thread::sleep_for(30ms);
   CHECK((f.state() == FailsafeState::Stopped));
-  a.core->link(ConnectionState::Disconnected, "network");
+  a.core->end("network");
   std::this_thread::sleep_for(30ms);
   CHECK(w.size() == 3);  // already stopped: one stop per stop
 }
 
-TEST_CASE("FS-2: input that arrived while e-stopped stays ignored after the clear") {
+TEST_CASE("FS-2: input that arrived while paused stays ignored after the room resumes") {
   auto a = make("rover");
   auto f = a.conn->failsafe();
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return f.active(); }));
-  a.core->roomMetadata(EstopMeta);
+  a.core->setPaused(Held);
   CHECK(waitFor([&] { return f.state() == FailsafeState::Stopped; }));
-  // Hold the event thread so the message and the clear queue up behind it, in that order.
+  // Hold the event thread so the message and the resume queue up behind it, in that order.
   std::promise<void> release;
   auto held = release.get_future().share();
   a.core->events().post([held] { held.wait(); });
-  a.core->receive(msg("drive", "x"));  // arrives while e-stopped
-  a.core->roomMetadata(ClearMeta);     // the clear comes in after it
+  a.core->receive(msg("drive", "x"));  // arrives while paused
+  a.core->setPaused(std::nullopt);     // the resume comes in after it
   release.set_value();
   std::this_thread::sleep_for(50ms);
   CHECK((f.state() == FailsafeState::Stopped));
-  CHECK((f.reason() == FailsafeReason::Estop));
+  CHECK((f.reason() == FailsafeReason::Paused));
 }
 
-TEST_CASE("FS-4: made in an e-stopped room, it announces its stop once") {
+TEST_CASE("FS-4: made in a paused room, it announces its stop once") {
   // Declared before the connection: its failsafes stop (and call back) when it ends.
   Watch w;
-  auto a = make("rover");
-  a.core->roomMetadata(EstopMeta, true);
+  auto a = make("rover", {"data.publish"}, Held);
   auto f = a.conn->failsafe();
   listen(f, w);
   CHECK((f.state() == FailsafeState::Stopped));
   CHECK(waitFor([&] { return w.size() == 1; }));
   std::this_thread::sleep_for(20ms);
-  CHECK(w.get() == std::vector<std::string>{"stop estop"});
+  CHECK(w.get() == std::vector<std::string>{"stop paused"});
 }
 
 TEST_CASE("FS-1: a negative timeout is refused; * means every topic") {
@@ -691,19 +762,19 @@ TEST_CASE("FS-1: a negative timeout is refused; * means every topic") {
 
 // ------------------------------------------------- review regressions
 
-TEST_CASE("a throwing app handler doesn't keep the failsafe from the e-stop or the end") {
+TEST_CASE("a throwing app handler doesn't keep the failsafe from the pause or the end") {
   // Declared before the connection: its failsafes stop (and call back) when it ends.
   Watch w;
   auto a = make("rover");
-  a.conn->onEstop([](const std::optional<Estop>&) { throw std::runtime_error("app bug"); });
+  a.conn->onPaused([](const std::optional<PauseState>&) { throw std::runtime_error("app bug"); });
   a.conn->onDisconnected([](const std::string&) { throw std::runtime_error("app bug"); });
   auto f = a.conn->failsafe();
   listen(f, w);
   a.core->receive(msg("drive", "x"));
   CHECK(waitFor([&] { return f.active(); }));
-  a.core->roomMetadata(EstopMeta);
+  a.core->setPaused(Held);
   CHECK(waitFor([&] { return w.size() == 1; }));
-  CHECK(w.get()[0] == "stop estop");
+  CHECK(w.get()[0] == "stop paused");
 }
 
 TEST_CASE("dropping the failsafe handle doesn't turn it off") {
@@ -713,22 +784,22 @@ TEST_CASE("dropping the failsafe handle doesn't turn it off") {
   a.conn->failsafe().onStop([&](FailsafeReason) { ++stops; });  // handle dropped at once
   a.core->receive(msg("drive", "x"));
   std::this_thread::sleep_for(20ms);
-  a.core->roomMetadata(EstopMeta);
+  a.core->setPaused(Held);
   CHECK(waitFor([&] { return stops == 1; }));
 }
 
-TEST_CASE("DATA-4: an RPC request whose sender isn't known goes unanswered") {
+TEST_CASE("DATA-4: an RPC request from a server goes unanswered") {
   auto a = make("rover");
   std::atomic<int> called{0};
   a.conn->rpc.handle("battery", [&](const Json&, const RpcContext&) {
     ++called;
     return Json(1);
   });
-  // Claims to be from "admin", but the media server doesn't say who sent it.
+  // Claims to be from "admin", but the relay says nobody in the room sent it.
   a.core->receive(msg("dh.rpc", R"({"rpc":1,"kind":"req","id":"x1","method":"battery","from":"admin"})", std::nullopt));
   std::this_thread::sleep_for(50ms);
   CHECK(called == 0);
-  CHECK(a.transport->sentCopy().empty());
+  CHECK(a.link->sentCopy().empty());
 }
 
 TEST_CASE("RPC envelopes with the wrong types are errors, not crashes") {
@@ -736,9 +807,9 @@ TEST_CASE("RPC envelopes with the wrong types are errors, not crashes") {
   auto b = make("rover");
   wire(a, b);
   a.core->receive(msg("dh.rpc", R"({"rpc":"1","kind":"req","id":"x","method":"m"})", "rover"));  // ignored
-  b.transport->drop = true;  // answer by hand below
+  b.link->drop = true;  // answer by hand below
   auto pending = a.conn->rpc.call("rover", "battery", nullptr, 2000);
-  auto sent = a.transport->sentCopy();
+  auto sent = a.link->sentCopy();
   REQUIRE(sent.size() == 1);
   auto id = Json::parse(sent[0].text)["id"].get<std::string>();
   a.core->receive(msg("dh.rpc", R"({"rpc":1,"kind":"res","id":")" + id + R"(","ok":1,"payload":2})", "rover"));
@@ -774,14 +845,41 @@ TEST_CASE("LINK-1: disconnect() ends it for good with reason client") {
   });
   a.conn->disconnect();
   a.conn->disconnect();
-  CHECK(a.transport->disconnected);
+  CHECK(a.link->closed);
+  CHECK(a.media->disconnected);
   CHECK(waitFor([&] { return count == 1; }));
   CHECK(reason == "client");
-  a.core->link(ConnectionState::Connected);  // nothing comes back from disconnected
+  a.core->linkState(detail::Half::Data, ConnectionState::Connected);  // nothing comes back from disconnected
   CHECK((a.conn->state() == ConnectionState::Disconnected));
 }
 
-TEST_CASE("FS-4: disconnect() stops the failsafe before the transport has finished leaving") {
+TEST_CASE("LINK-1: the connection is up while both halves are, and over when either ends") {
+  auto a = make("rover");
+  std::mutex mu;
+  std::vector<std::string> seen;
+  auto note = [&](std::string what) {
+    std::lock_guard<std::mutex> lock(mu);
+    seen.push_back(std::move(what));
+  };
+  a.conn->onReconnecting([&] { note("reconnecting"); });
+  a.conn->onReconnected([&] { note("reconnected"); });
+  a.conn->onDisconnected([&](const std::string& reason) { note(reason); });
+  a.core->linkState(detail::Half::Media, ConnectionState::Reconnecting);
+  CHECK((a.conn->state() == ConnectionState::Reconnecting));
+  CHECK(codeOf([&] { a.conn->data.send("drive", "x"); }) == "");  // the data link is fine
+  a.core->linkState(detail::Half::Data, ConnectionState::Reconnecting);
+  a.core->linkState(detail::Half::Media, ConnectionState::Connected);
+  CHECK((a.conn->state() == ConnectionState::Reconnecting));
+  a.core->linkState(detail::Half::Data, ConnectionState::Connected);
+  CHECK((a.conn->state() == ConnectionState::Connected));
+  a.core->end("removed");  // as either half reports it
+  a.core->end("network");
+  CHECK(waitFor([&] { return a.link->closed && a.media->disconnected; }));  // the other half is let go
+  std::lock_guard<std::mutex> lock(mu);
+  CHECK(seen == std::vector<std::string>{"reconnecting", "reconnected", "removed"});
+}
+
+TEST_CASE("FS-4: disconnect() stops the failsafe before the connection has finished leaving") {
   std::atomic<int> stops{0};
   std::atomic<bool> stoppedInTime{false};
   auto robot = make("robot");
@@ -794,10 +892,10 @@ TEST_CASE("FS-4: disconnect() stops the failsafe before the transport has finish
   robot.core->receive(msg("drive", "x"));
   REQUIRE(waitFor([&] { return failsafe.active(); }));
   // Leaving can take seconds when the network is slow about it.
-  robot.transport->onLeave = [&] { stoppedInTime = waitFor([&] { return stops == 1; }, 500ms); };
+  robot.link->onLeave = [&] { stoppedInTime = waitFor([&] { return stops == 1; }, 500ms); };
   robot.conn->disconnect();
   CHECK(stoppedInTime);
-  CHECK(robot.transport->disconnected);
+  CHECK(robot.media->disconnected);
   CHECK(waitFor([&] { return stops == 1; }));
 }
 

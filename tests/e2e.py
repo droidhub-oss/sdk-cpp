@@ -80,11 +80,10 @@ async def main():
         joined = await dev.wait(lambda l: l.startswith("joined rover") or l.startswith("error"), 20)
         check(joined is not None and joined.startswith("joined rover"), "AUTH: the device joins with a stream key, as its identity", joined or "")
         check(joined is not None and "data.publish" in joined, "CAP-1: it starts with the grant's capabilities", joined or "")
-        # Let the pilot see the device (and LiveKit learn who's who) before sending.
         end = time.monotonic() + 10
         while time.monotonic() < end and not any(p.identity == "rover" for p in pilot.participants()):
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(2.5)
+            await asyncio.sleep(0.02)
+        check(any(p.identity == "rover" for p in pilot.participants()), "the pilot sees the device")
 
         # ---- data and the failsafe
         m = dev.mark()
@@ -165,7 +164,7 @@ async def main():
         await cam.stop()
         await mic.stop()
 
-        # ---- e-stop, while the pilot keeps driving
+        # ---- a pause, while the pilot keeps driving
         sent = {}
         async def keep_driving(conn):
             try:
@@ -183,25 +182,25 @@ async def main():
         m = dev.mark()
         driving = asyncio.ensure_future(keep_driving(pilot))
         await dev.wait(lambda l: l.startswith("drive pilot"), since=m)
-        await dh.room(rid).estop("e2e")
-        line = await dev.wait(lambda l: l.startswith("estop"), since=m)
-        check(line == "estop e2e", "ESTOP-3: the device sees the e-stop with its reason", line or "")
-        check(await dev.wait(lambda l: l == "stop estop", since=m) is not None, "FS-4: the e-stop stops the failsafe")
+        await dh.room(rid).pause("e2e")
+        line = await dev.wait(lambda l: l.startswith("paused"), since=m)
+        check(line == "paused e2e", "the device sees the pause with its reason", line or "")
+        check(await dev.wait(lambda l: l == "stop paused", since=m) is not None, "FS-4: the pause stops the failsafe")
         await driving
         m = dev.mark()
         try:
             await pilot.data.send("cmd", "send")
-            check(False, "ESTOP-2: sending fails while e-stopped (pilot)")
+            check(False, "sending fails while the room is paused (pilot)")
         except DroidHubError as e:
-            check(e.code == "estopped", "ESTOP-2: sending fails while e-stopped (pilot)", e.code)
-        await dh.room(rid).clear_estop()
-        line = await dev.wait(lambda l: l == "estop cleared", since=m)
-        check(line is not None, "ESTOP-3: clearing it emits null")
+            check(e.code == "room_paused", "sending fails while the room is paused (pilot)", e.code)
+        await dh.room(rid).resume()
+        line = await dev.wait(lambda l: l == "resumed", since=m)
+        check(line is not None, "the device sees it resume")
         await asyncio.sleep(1.0)
         m = dev.mark()
         await pilot.data.send("cmd", "send")
         line = await dev.wait(lambda l: l.startswith("send "), since=m)
-        check(line == "send ok", "the device sends again once it's cleared", line or "")
+        check(line == "send ok", "the device sends again once it's resumed", line or "")
 
         # ---- capabilities follow the server
         m = dev.mark()
@@ -236,8 +235,6 @@ async def main():
         line = await dev.wait(lambda l: l.startswith("drive "), since=m)
         check(line is not None and line.startswith("drive ? "), "DATA-4: a server's message has no sender", line or "")
         check(await dev.wait(lambda l: l == "hold-resume", since=m) is not None, "FS-5: input resumes a failsafe with no timer")
-        # Once a removal is asked for, the media server stops forwarding data to the
-        # connection, about 8 s before it ends it: the 300 ms failsafe times out first.
         await dh.room(rid).participants.remove("rover")
         line = await dev.wait(lambda l: l.startswith("disconnected"), since=m, timeout=20)
         check(line == "disconnected removed", "LINK-4: removal ends it with reason removed", line or "")

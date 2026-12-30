@@ -17,8 +17,6 @@ namespace droidhub::detail {
 
 namespace {
 
-std::once_flag curlInit;
-
 struct Response {
   std::string body;
   std::optional<double> retryAfter;
@@ -74,6 +72,11 @@ double delayFor(int attempt, const Error& error) {
 
 }  // namespace
 
+void startCurl() {
+  static std::once_flag once;
+  std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
 std::string seg(const std::string& value) {
   static const char* hex = "0123456789ABCDEF";
   std::string out;
@@ -92,7 +95,7 @@ std::string seg(const std::string& value) {
 
 Http::Http(std::string key, std::string baseUrl, int maxRetries, double timeoutSeconds)
     : key_(std::move(key)), baseUrl_(std::move(baseUrl)), maxRetries_(maxRetries), timeoutSeconds_(timeoutSeconds) {
-  std::call_once(curlInit, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+  startCurl();
 }
 
 Json Http::request(const std::string& method, const std::string& path, const std::optional<Json>& body) {

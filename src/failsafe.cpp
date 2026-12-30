@@ -36,8 +36,8 @@ void FailsafeImpl::start() {
     initial = FailsafeReason::Disconnected;
   } else {
     offs.push_back(core->input.on(with([](FailsafeImpl& f, const Message& m) { f.input(m); })));
-    offs.push_back(core->estopChanged.on(with([](FailsafeImpl& f, const std::optional<Estop>& e) {
-      if (e) f.stop(FailsafeReason::Estop);
+    offs.push_back(core->pausedChanged.on(with([](FailsafeImpl& f, const std::optional<PauseState>& paused) {
+      if (paused) f.stop(FailsafeReason::Paused);
     })));
     offs.push_back(core->reconnecting.on(with([](FailsafeImpl& f) { f.stop(FailsafeReason::Reconnecting); })));
     offs.push_back(core->disconnected.on(with([](FailsafeImpl& f, const std::string&) {
@@ -54,7 +54,7 @@ void FailsafeImpl::start() {
     })));
     if (core->orderedState() == ConnectionState::Disconnected) initial = FailsafeReason::Disconnected;
     else if (core->orderedState() == ConnectionState::Reconnecting) initial = FailsafeReason::Reconnecting;
-    else if (core->orderedEstopped()) initial = FailsafeReason::Estop;
+    else if (core->orderedPaused()) initial = FailsafeReason::Paused;
   }
 
   bool closeNow = false;
@@ -135,7 +135,7 @@ void FailsafeImpl::input(const Message& message) {
   if (topics_ && !topics_->count(message.topic)) return;
   auto core = core_.lock();
   if (!core) return;
-  // Nothing moves while the link is down or the room is e-stopped, whatever arrives:
+  // Nothing moves while the link is down or the room is paused, whatever arrives:
   // as of when it arrived, not as of now.
   if (!core->safeForInput()) return;
   bool resume = false;
@@ -163,7 +163,7 @@ void FailsafeImpl::stop(FailsafeReason reason) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (closed_ || state_ == FailsafeState::Stopped) return;
-    // Silence and a sender leaving only matter once input has started; the e-stop and the link always do.
+    // Silence and a sender leaving only matter once input has started; the pause and the link always do.
     if ((reason == FailsafeReason::Timeout || reason == FailsafeReason::SenderLeft) && state_ != FailsafeState::Active)
       return;
     clearTimer();

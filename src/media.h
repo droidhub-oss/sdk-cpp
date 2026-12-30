@@ -1,10 +1,10 @@
 #pragma once
 
-// What a transport (LiveKit today) does for a connection. The Core keeps
-// everything else: capabilities, the e-stop, data routing, RPC, failsafes.
+// Video and audio in one room, over one kind of transport (LiveKit today).
+// Everything else about a connection is the Core's and the data link's.
 
-#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,14 +13,15 @@
 
 namespace droidhub::detail {
 
-class Transport {
- public:
-  virtual ~Transport() = default;
+/** The capabilities in a participant's metadata on the media server; nullopt when it doesn't say. */
+std::optional<std::vector<std::string>> grantedCan(const std::string& metadata);
+/** The name a participant's video goes by, from its metadata on the media server. */
+std::optional<std::string> videoNameFrom(const std::string& metadata);
 
-  /** Send one message. Blocks until the media engine takes it; throws Error when it won't. */
-  virtual void sendData(const std::string& topic, const std::vector<std::uint8_t>& data,
-                        const std::vector<std::string>& to, bool reliable) = 0;
-  virtual std::vector<Participant> participants() const = 0;
+class Media {
+ public:
+  virtual ~Media() = default;
+
   /** Video and sound received so far that's still being published. */
   virtual std::vector<std::shared_ptr<RemoteVideo>> videos() const = 0;
   virtual std::vector<std::shared_ptr<RemoteAudio>> sounds() const = 0;

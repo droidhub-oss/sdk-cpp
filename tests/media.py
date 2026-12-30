@@ -1,8 +1,8 @@
 """
 Media test: encoded video and sound through a real media server, with no
 DroidHub account. Starts livekit-server (on the PATH, or LIVEKIT_SERVER) and a
-stand-in for the two API calls a stream key makes, both on this machine only,
-then runs the C++ test against them.
+stand-in for the two API calls a stream key makes and the data service, both on
+this machine only, then runs the C++ test against them.
 
     python3 tests/media.py build/droidhub_media_test
 """
@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -63,7 +64,10 @@ def media_token(identity):
 
 
 def stand_in(media_url):
-    """Answers whoami and connect the way the API does for a stream key, dh_sk_<identity>."""
+    """
+    Answers whoami and connect the way the API does for a stream key,
+    dh_sk_<identity>, and holds the data connections open.
+    """
 
     class Api(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -80,13 +84,53 @@ def stand_in(media_url):
             self.wfile.write(raw)
 
         def do_GET(self):
-            self.answer({"kind": "stream", "roomId": "media", "can": CAN})
+            if self.headers.get("Upgrade", "").lower() == "websocket":
+                self.data_link()
+            else:
+                self.answer({"kind": "stream", "roomId": "media", "can": CAN})
+
+        def data_link(self):
+            """The least a data service does: lets the connection in, and says it's still there."""
+            self.close_connection = True
+            accept = hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept.digest()).decode())
+            self.end_headers()
+
+            def say(doc):
+                raw = json.dumps(doc).encode()
+                length = bytes([len(raw)]) if len(raw) < 126 else b"\x7e" + len(raw).to_bytes(2, "big")
+                self.wfile.write(b"\x81" + length + raw)
+
+            identity = self.path.rsplit("=", 1)[1]
+            say({"t": "ready", "room": "media", "identity": identity, "can": CAN, "paused": None, "participants": [], "ticket": "t"})
+            while True:
+                if not select.select([self.connection], [], [], 2)[0]:
+                    say({"t": "hb"})
+                    continue
+                head = self.take(2)
+                if len(head) < 2 or head[0] & 15 == 8:
+                    return
+                size = head[1] & 127
+                if size > 125:
+                    size = int.from_bytes(self.take(2 if size == 126 else 8), "big")
+                self.take(4 + size)
+
+        def take(self, size):
+            return self.connection.recv(size, socket.MSG_WAITALL)
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             identity = self.headers["Authorization"].rsplit("dh_sk_", 1)[1]
             self.answer(
                 {
+                    "data": {
+                        "kind": "websocket",
+                        "url": f"ws://{self.headers['Host']}/v1/connect?identity={identity}",
+                        "token": "t",
+                    },
                     "transport": {"kind": "livekit", "url": media_url, "token": media_token(identity)},
                     "room": {"id": "media"},
                     "identity": identity,

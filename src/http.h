@@ -9,6 +9,9 @@
 
 namespace droidhub::detail {
 
+/** Get libcurl ready, once per process. */
+void startCurl();
+
 /** The longest Retry-After the SDK waits out by itself; longer ones are thrown. */
 inline constexpr double MaxRetryWaitSeconds = 30;
 
